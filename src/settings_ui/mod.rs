@@ -13,8 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsDialogMessageW, LoadIconW, PostMessageW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, BS_OWNERDRAW, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CB_SETITEMHEIGHT, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
-    CBS_OWNERDRAWFIXED, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDCANCEL,
-    IDI_APPLICATION, IDOK, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
+    CBS_OWNERDRAWFIXED, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU,
+    IDI_APPLICATION, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
     WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEMOVE, WM_NCPAINT, WM_PAINT,
     WM_SETFONT, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CONTROLPARENT,
@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::Settings;
+use crate::i18n::{Language, Strings};
 use crate::updater::{self, UpdateInfo};
 
 mod controls;
@@ -31,7 +32,6 @@ mod theme;
 use self::theme::*;
 
 const SETTINGS_CLASS_NAME: &str = "RostfunkSettingsWindowClass";
-const SETTINGS_WINDOW_TITLE: &str = "Einstellungen";
 
 pub(crate) const ID_DEVICE_EDIT: i32 = 101;
 pub(crate) const ID_FOCUS_CHECK: i32 = 102;
@@ -41,6 +41,8 @@ pub(crate) const ID_CHANNEL_COMBO: i32 = 105;
 pub(crate) const ID_OPEN_CONFIG_BUTTON: i32 = 106;
 pub(crate) const ID_AUTOSTART_CHECK: i32 = 107;
 pub(crate) const ID_UPDATE_BUTTON: i32 = 108;
+pub(crate) const ID_LANGUAGE_COMBO: i32 = 109;
+pub(crate) const ID_DONE_BUTTON: i32 = 110;
 
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 50;
 const WM_APP_QUIT: u32 = WM_APP + 3;
@@ -53,6 +55,12 @@ const SS_CENTERIMAGE: u32 = 0x0200;
 const SS_ENDELLIPSIS: u32 = 0x4000;
 
 const TME_LEAVE: u32 = 0x0002;
+const CBN_SELCHANGE: u32 = 1;
+const EN_CHANGE: u32 = 0x0300;
+const EN_KILLFOCUS: u32 = 0x0200;
+const WM_TIMER: u32 = 0x0113;
+const DEVICE_NAME_TIMER_ID: usize = 1;
+const DEVICE_NAME_DEBOUNCE_MS: u32 = 600;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -67,6 +75,8 @@ unsafe extern "system" {
     fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
     fn BeginPaint(hwnd: HWND, paint: *mut PaintStruct) -> *mut c_void;
     fn EndPaint(hwnd: HWND, paint: *const PaintStruct) -> i32;
+    fn SetTimer(hwnd: HWND, id_event: usize, elapse: u32, timer_func: *const c_void) -> usize;
+    fn KillTimer(hwnd: HWND, id_event: usize) -> i32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
     fn TrackMouseEvent(event: *mut TrackMouseEventStruct) -> i32;
     fn CallWindowProcW(
@@ -125,6 +135,18 @@ enum UpdateThreadResult {
     Install(Result<(), String>),
 }
 
+#[derive(Debug, Clone)]
+enum UpdateUiStatus {
+    Idle,
+    Searching,
+    UpToDate,
+    Available(String),
+    CheckError(String),
+    Downloading,
+    InstallError(String),
+    Downloaded,
+}
+
 struct DialogContext {
     owner: HWND,
     dpi: u32,
@@ -141,24 +163,29 @@ struct DialogContext {
     autostart_check: HWND,
     combo: HWND,
     combo_old_proc: isize,
+    language_combo: HWND,
+    language_combo_old_proc: isize,
+    language: Language,
+    update_status: UpdateUiStatus,
     status_label: HWND,
     update_button: HWND,
     update_old_proc: isize,
-    cancel_button: HWND,
-    cancel_old_proc: isize,
+    done_button: HWND,
+    done_old_proc: isize,
     open_config_button: HWND,
     open_config_old_proc: isize,
-    save_button: HWND,
-    save_old_proc: isize,
     hovered_button: HWND,
     status_color: u32,
     focus_on_connect: bool,
     start_maximized: bool,
     auto_check_updates: bool,
     autostart: bool,
+    device_name: String,
+    device_timer_active: bool,
+    on_change_data: *mut c_void,
+    on_change: unsafe fn(*mut c_void, &Settings),
     pending_update: Option<UpdateInfo>,
     update_busy: bool,
-    result: Option<Settings>,
     done: bool,
 }
 
@@ -166,15 +193,25 @@ impl DialogContext {
     fn s(&self, value: i32) -> i32 {
         scale(self.dpi, value)
     }
+
+    fn strings(&self) -> &'static Strings {
+        Strings::for_language(self.language)
+    }
 }
 
 fn scale(dpi: u32, value: i32) -> i32 {
     ((value as f64) * (dpi as f64) / 96.0).round() as i32
 }
 
-pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings> {
+pub fn show_settings_dialog<F>(owner: HWND, current: &Settings, mut on_change: F)
+where
+    F: FnMut(&Settings),
+{
+    let on_change_data = (&mut on_change as *mut F).cast::<c_void>();
+    let language = current.resolved_language();
+    let strings = Strings::for_language(language);
     let class_name = wide(SETTINGS_CLASS_NAME);
-    let title = wide(SETTINGS_WINDOW_TITLE);
+    let title = wide(strings.settings_title);
     let instance = HINSTANCE(unsafe { GetModuleHandleW(ptr::null()) });
     let icon = unsafe { LoadIconW(Some(instance), PCWSTR(1usize as *const u16)) }
         .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) })
@@ -196,7 +233,7 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
     unsafe {
         let atom = RegisterClassW(&window_class);
         if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-            return None;
+            return;
         }
     }
 
@@ -243,7 +280,7 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
                 DeleteObject(header_font);
                 DeleteObject(check_font);
             }
-            return None;
+            return;
         }
     };
 
@@ -329,9 +366,37 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
         );
     }
 
+    let language_combo = create_control(
+        "COMBOBOX",
+        "",
+        combo_style,
+        s(282),
+        s(257),
+        s(166),
+        s(170),
+        dlg,
+        ID_LANGUAGE_COMBO,
+        instance,
+        font,
+    );
+    unsafe {
+        SendMessageW(
+            language_combo,
+            CB_SETITEMHEIGHT,
+            Some(WPARAM((-1isize) as usize)),
+            Some(LPARAM(s(30) as isize)),
+        );
+        SendMessageW(
+            language_combo,
+            CB_SETITEMHEIGHT,
+            Some(WPARAM(0)),
+            Some(LPARAM(s(28) as isize)),
+        );
+    }
+
     let focus_check = create_control(
         "BUTTON",
-        "Bei Verbindung automatisch in den Vordergrund",
+        strings.focus_check,
         owner_draw_style,
         s(32),
         s(119),
@@ -344,7 +409,7 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
     );
     let max_check = create_control(
         "BUTTON",
-        "Spiegelung maximiert starten",
+        strings.maximize_check,
         owner_draw_style,
         s(32),
         s(149),
@@ -357,7 +422,7 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
     );
     let auto_check = create_control(
         "BUTTON",
-        "Beim Start automatisch nach Updates suchen",
+        strings.auto_update_check,
         owner_draw_style,
         s(32),
         s(303),
@@ -370,7 +435,7 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
     );
     let autostart_check = create_control(
         "BUTTON",
-        "Mit Windows starten",
+        strings.autostart_check,
         owner_draw_style,
         s(32),
         s(333),
@@ -383,7 +448,7 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
     );
     let update_button = create_control(
         "BUTTON",
-        "Jetzt nach Updates suchen",
+        strings.update_search_button,
         owner_draw_style,
         s(32),
         s(373),
@@ -409,7 +474,7 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
     );
     let open_config_button = create_control(
         "BUTTON",
-        "config.ini öffnen",
+        strings.open_config_button,
         owner_draw_style,
         s(16),
         s(443),
@@ -420,29 +485,16 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
         instance,
         font,
     );
-    let cancel_button = create_control(
+    let done_button = create_control(
         "BUTTON",
-        "Abbrechen",
-        owner_draw_style,
-        s(280),
-        s(443),
-        s(88),
-        s(28),
-        dlg,
-        IDCANCEL.0,
-        instance,
-        font,
-    );
-    let save_button = create_control(
-        "BUTTON",
-        "Speichern",
+        strings.done_button,
         owner_draw_style,
         s(376),
         s(443),
         s(88),
         s(28),
         dlg,
-        IDOK.0,
+        ID_DONE_BUTTON,
         instance,
         font,
     );
@@ -473,6 +525,41 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
             0
         };
         SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(index)), None);
+
+        let auto = wide(strings.language_auto);
+        let german = wide(strings.language_de);
+        let english = wide(strings.language_en);
+        SendMessageW(
+            language_combo,
+            CB_ADDSTRING,
+            None,
+            Some(LPARAM(auto.as_ptr() as isize)),
+        );
+        SendMessageW(
+            language_combo,
+            CB_ADDSTRING,
+            None,
+            Some(LPARAM(german.as_ptr() as isize)),
+        );
+        SendMessageW(
+            language_combo,
+            CB_ADDSTRING,
+            None,
+            Some(LPARAM(english.as_ptr() as isize)),
+        );
+        let language_index = if current.language.trim().eq_ignore_ascii_case("de") {
+            1
+        } else if current.language.trim().eq_ignore_ascii_case("en") {
+            2
+        } else {
+            0
+        };
+        SendMessageW(
+            language_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(language_index)),
+            None,
+        );
     }
 
     let autostart = crate::tray::is_autostart_enabled();
@@ -492,24 +579,29 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
         autostart_check,
         combo,
         combo_old_proc: 0,
+        language_combo,
+        language_combo_old_proc: 0,
+        language,
+        update_status: UpdateUiStatus::Idle,
         status_label,
         update_button,
         update_old_proc: 0,
-        cancel_button,
-        cancel_old_proc: 0,
+        done_button,
+        done_old_proc: 0,
         open_config_button,
         open_config_old_proc: 0,
-        save_button,
-        save_old_proc: 0,
         hovered_button: HWND::default(),
         status_color: COLOR_TEXT_SECONDARY,
         focus_on_connect: current.focus_on_connect,
         start_maximized: current.start_maximized,
         auto_check_updates: current.auto_check_updates,
         autostart,
+        device_name: current.device_name.clone(),
+        device_timer_active: false,
+        on_change_data,
+        on_change: invoke_change::<F>,
         pending_update: None,
         update_busy: false,
-        result: None,
         done: false,
     });
     let ctx_ptr = &mut *ctx as *mut DialogContext;
@@ -518,16 +610,17 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
         SetWindowLongPtrW(combo, GWLP_USERDATA, ctx_ptr as isize);
         ctx.combo_old_proc =
             SetWindowLongPtrW(combo, GWLP_WNDPROC, combo_subclass_proc as *const () as isize);
-        for button in [save_button, cancel_button, open_config_button, update_button] {
+        SetWindowLongPtrW(language_combo, GWLP_USERDATA, ctx_ptr as isize);
+        ctx.language_combo_old_proc = SetWindowLongPtrW(
+            language_combo,
+            GWLP_WNDPROC,
+            combo_subclass_proc as *const () as isize,
+        );
+        for button in [done_button, open_config_button, update_button] {
             SetWindowLongPtrW(button, GWLP_USERDATA, ctx_ptr as isize);
         }
-        ctx.save_old_proc =
-            SetWindowLongPtrW(save_button, GWLP_WNDPROC, button_subclass_proc as *const () as isize);
-        ctx.cancel_old_proc = SetWindowLongPtrW(
-            cancel_button,
-            GWLP_WNDPROC,
-            button_subclass_proc as *const () as isize,
-        );
+        ctx.done_old_proc =
+            SetWindowLongPtrW(done_button, GWLP_WNDPROC, button_subclass_proc as *const () as isize);
         ctx.open_config_old_proc = SetWindowLongPtrW(
             open_config_button,
             GWLP_WNDPROC,
@@ -570,7 +663,7 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
         let _ = SetForegroundWindow(owner);
     }
 
-    ctx.result.take()
+
 }
 
 fn create_control(
@@ -649,6 +742,78 @@ fn read_channel(combo: HWND) -> String {
     }
 }
 
+fn read_language(combo: HWND) -> String {
+    let selection = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None) }.0;
+    match selection {
+        1 => "de".to_string(),
+        2 => "en".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+fn refresh_update_texts(ctx: &mut DialogContext) {
+    let strings = Strings::for_language(ctx.language);
+    let (status, button) = match &ctx.update_status {
+        UpdateUiStatus::Idle => (String::new(), strings.update_search_button),
+        UpdateUiStatus::Searching => (
+            strings.update_searching_status.to_string(),
+            strings.update_searching_button,
+        ),
+        UpdateUiStatus::UpToDate => (
+            strings.update_up_to_date(env!("CARGO_PKG_VERSION")),
+            strings.update_search_button,
+        ),
+        UpdateUiStatus::Available(version) => {
+            (strings.update_available(version), strings.update_install_button)
+        }
+        UpdateUiStatus::CheckError(error) => {
+            (strings.update_error(error), strings.update_search_button)
+        }
+        UpdateUiStatus::Downloading => (
+            strings.update_downloading_status.to_string(),
+            strings.update_installing_button,
+        ),
+        UpdateUiStatus::InstallError(error) => {
+            (strings.update_error(error), strings.update_install_button)
+        }
+        UpdateUiStatus::Downloaded => (
+            strings.update_downloaded.to_string(),
+            strings.update_install_button,
+        ),
+    };
+    set_text(ctx.status_label, &status);
+    set_text(ctx.update_button, button);
+    invalidate(ctx.status_label);
+    invalidate(ctx.update_button);
+}
+
+fn apply_language(ctx: &mut DialogContext, dlg: HWND) {
+    let strings = Strings::for_language(ctx.language);
+    set_text(dlg, strings.settings_title);
+    set_text(ctx.focus_check, strings.focus_check);
+    set_text(ctx.max_check, strings.maximize_check);
+    set_text(ctx.auto_check, strings.auto_update_check);
+    set_text(ctx.autostart_check, strings.autostart_check);
+    set_text(ctx.open_config_button, strings.open_config_button);
+    set_text(ctx.done_button, strings.done_button);
+    refresh_update_texts(ctx);
+    for hwnd in [
+        dlg,
+        ctx.focus_check,
+        ctx.max_check,
+        ctx.auto_check,
+        ctx.autostart_check,
+        ctx.update_button,
+        ctx.open_config_button,
+        ctx.done_button,
+        ctx.status_label,
+        ctx.combo,
+        ctx.language_combo,
+    ] {
+        invalidate(hwnd);
+    }
+}
+
 fn invalidate(hwnd: HWND) {
     unsafe {
         InvalidateRect(hwnd, ptr::null(), 1);
@@ -682,10 +847,8 @@ fn start_update_search(ctx: &mut DialogContext, dlg: HWND) {
     ctx.update_busy = true;
     ctx.pending_update = None;
     ctx.status_color = COLOR_TEXT_SECONDARY;
-    set_text(ctx.status_label, "Suche nach Updates...");
-    set_text(ctx.update_button, "Suche...");
-    invalidate(ctx.update_button);
-    invalidate(ctx.status_label);
+    ctx.update_status = UpdateUiStatus::Searching;
+    refresh_update_texts(ctx);
     let dlg_addr = dlg.0 as isize;
     let _ = thread::Builder::new()
         .name("rostfunk-settings-update-check".to_owned())
@@ -704,10 +867,8 @@ fn start_update_install(ctx: &mut DialogContext, dlg: HWND, info: UpdateInfo) {
     }
     ctx.update_busy = true;
     ctx.status_color = COLOR_STATUS_UPDATE;
-    set_text(ctx.status_label, "Update wird heruntergeladen...");
-    set_text(ctx.update_button, "Wird installiert...");
-    invalidate(ctx.update_button);
-    invalidate(ctx.status_label);
+    ctx.update_status = UpdateUiStatus::Downloading;
+    refresh_update_texts(ctx);
     let dlg_addr = dlg.0 as isize;
     let _ = thread::Builder::new()
         .name("rostfunk-settings-update-install".to_owned())
@@ -720,7 +881,39 @@ fn start_update_install(ctx: &mut DialogContext, dlg: HWND, info: UpdateInfo) {
         });
 }
 
-fn save_from_controls(ctx: &mut DialogContext) {
+unsafe fn invoke_change<F>(data: *mut c_void, settings: &Settings)
+where
+    F: FnMut(&Settings),
+{
+    let callback = unsafe { &mut *(data as *mut F) };
+    callback(settings);
+}
+
+fn current_settings(ctx: &DialogContext) -> Settings {
+    Settings {
+        device_name: ctx.device_name.clone(),
+        focus_on_connect: ctx.focus_on_connect,
+        start_maximized: ctx.start_maximized,
+        auto_check_updates: ctx.auto_check_updates,
+        update_channel: read_channel(ctx.combo),
+        language: read_language(ctx.language_combo),
+    }
+}
+
+fn emit_change(ctx: &DialogContext) {
+    let settings = current_settings(ctx);
+    unsafe {
+        (ctx.on_change)(ctx.on_change_data, &settings);
+    }
+}
+
+fn flush_device_name(ctx: &mut DialogContext, dlg: HWND) {
+    if ctx.device_timer_active {
+        unsafe {
+            KillTimer(dlg, DEVICE_NAME_TIMER_ID);
+        }
+        ctx.device_timer_active = false;
+    }
     let raw_name = read_text(ctx.edit);
     let trimmed = raw_name.trim();
     let device_name = if trimmed.is_empty() {
@@ -728,22 +921,32 @@ fn save_from_controls(ctx: &mut DialogContext) {
     } else {
         trimmed.to_string()
     };
-    let update_channel = read_channel(ctx.combo);
-    let autostart_result = if ctx.autostart {
-        crate::tray::enable_autostart()
-    } else {
-        crate::tray::disable_autostart()
-    };
-    if let Err(error) = autostart_result {
-        eprintln!("[Rostfunk] Autostart konnte nicht angepasst werden: {error}");
+    if device_name != ctx.device_name {
+        ctx.device_name = device_name;
+        emit_change(ctx);
     }
-    ctx.result = Some(Settings {
-        device_name,
-        focus_on_connect: ctx.focus_on_connect,
-        start_maximized: ctx.start_maximized,
-        auto_check_updates: ctx.auto_check_updates,
-        update_channel,
-    });
+}
+
+fn schedule_device_name_save(ctx: &mut DialogContext, dlg: HWND) {
+    if ctx.device_timer_active {
+        unsafe {
+            KillTimer(dlg, DEVICE_NAME_TIMER_ID);
+        }
+        ctx.device_timer_active = false;
+    }
+    let timer = unsafe {
+        SetTimer(
+            dlg,
+            DEVICE_NAME_TIMER_ID,
+            DEVICE_NAME_DEBOUNCE_MS,
+            ptr::null(),
+        )
+    };
+    if timer == 0 {
+        flush_device_name(ctx, dlg);
+    } else {
+        ctx.device_timer_active = true;
+    }
 }
 
 unsafe extern "system" fn button_subclass_proc(
@@ -755,10 +958,8 @@ unsafe extern "system" fn button_subclass_proc(
     let Some(ctx) = dialog_context(hwnd) else {
         return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     };
-    let old_proc = if hwnd == ctx.save_button {
-        ctx.save_old_proc
-    } else if hwnd == ctx.cancel_button {
-        ctx.cancel_old_proc
+    let old_proc = if hwnd == ctx.done_button {
+        ctx.done_old_proc
     } else if hwnd == ctx.open_config_button {
         ctx.open_config_old_proc
     } else {
@@ -819,7 +1020,14 @@ unsafe extern "system" fn combo_subclass_proc(
             }
             LRESULT(0)
         }
-        _ => unsafe { CallWindowProcW(ctx.combo_old_proc, hwnd, message, wparam, lparam) },
+        _ => {
+            let old_proc = if hwnd == ctx.language_combo {
+                ctx.language_combo_old_proc
+            } else {
+                ctx.combo_old_proc
+            };
+            unsafe { CallWindowProcW(old_proc, hwnd, message, wparam, lparam) }
+        }
     }
 }
 
@@ -909,36 +1117,67 @@ unsafe extern "system" fn settings_window_proc(
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
+            let notification = ((wparam.0 >> 16) & 0xFFFF) as u32;
             let Some(ctx) = dialog_context(hwnd) else {
                 return LRESULT(0);
             };
             match id {
-                id if id == IDOK.0 => {
-                    save_from_controls(ctx);
+                ID_DONE_BUTTON => {
+                    flush_device_name(ctx, hwnd);
                     ctx.done = true;
                 }
-                id if id == IDCANCEL.0 => {
-                    ctx.result = None;
-                    ctx.done = true;
-                }
+                ID_DEVICE_EDIT => match notification {
+                    EN_CHANGE => schedule_device_name_save(ctx, hwnd),
+                    EN_KILLFOCUS => flush_device_name(ctx, hwnd),
+                    _ => {}
+                },
                 ID_OPEN_CONFIG_BUTTON => {
                     let _ = crate::tray::open_in_default_editor(&crate::config::config_path());
                 }
                 ID_FOCUS_CHECK => {
                     ctx.focus_on_connect = !ctx.focus_on_connect;
                     invalidate(ctx.focus_check);
+                    emit_change(ctx);
                 }
                 ID_MAXIMIZED_CHECK => {
                     ctx.start_maximized = !ctx.start_maximized;
                     invalidate(ctx.max_check);
+                    emit_change(ctx);
                 }
                 ID_AUTO_CHECK => {
                     ctx.auto_check_updates = !ctx.auto_check_updates;
                     invalidate(ctx.auto_check);
+                    emit_change(ctx);
                 }
                 ID_AUTOSTART_CHECK => {
                     ctx.autostart = !ctx.autostart;
                     invalidate(ctx.autostart_check);
+                    let autostart_result = if ctx.autostart {
+                        crate::tray::enable_autostart()
+                    } else {
+                        crate::tray::disable_autostart()
+                    };
+                    if let Err(error) = autostart_result {
+                        eprintln!("[Rostfunk] Autostart konnte nicht angepasst werden: {error}");
+                    }
+                }
+                ID_CHANNEL_COMBO => {
+                    if notification == CBN_SELCHANGE {
+                        emit_change(ctx);
+                    }
+                }
+                ID_LANGUAGE_COMBO => {
+                    if notification == CBN_SELCHANGE {
+                        let selection =
+                            unsafe { SendMessageW(ctx.language_combo, CB_GETCURSEL, None, None) }.0;
+                        ctx.language = match selection {
+                            1 => Language::De,
+                            2 => Language::En,
+                            _ => Language::detect_system(),
+                        };
+                        apply_language(ctx, hwnd);
+                        emit_change(ctx);
+                    }
                 }
                 ID_UPDATE_BUTTON => {
                     if let Some(info) = ctx.pending_update.clone() {
@@ -961,82 +1200,65 @@ unsafe extern "system" fn settings_window_proc(
                             ctx.update_busy = false;
                             ctx.pending_update = None;
                             ctx.status_color = COLOR_STATUS_OK;
-                            set_text(
-                                ctx.status_label,
-                                &format!(
-                                    "Rostfunk ist aktuell (v{}).",
-                                    env!("CARGO_PKG_VERSION")
-                                ),
-                            );
-                            set_text(ctx.update_button, "Jetzt nach Updates suchen");
-                            invalidate(ctx.update_button);
-                            invalidate(ctx.status_label);
+                            ctx.update_status = UpdateUiStatus::UpToDate;
+                            refresh_update_texts(ctx);
                         }
                         UpdateThreadResult::Check(Ok(Some(info))) => {
                             ctx.update_busy = false;
                             let version = info.version.clone();
                             ctx.pending_update = Some(info);
                             ctx.status_color = COLOR_STATUS_UPDATE;
-                            set_text(
-                                ctx.status_label,
-                                &format!("Update verfügbar: v{version}"),
-                            );
-                            set_text(ctx.update_button, "Update installieren");
-                            invalidate(ctx.update_button);
-                            invalidate(ctx.status_label);
+                            ctx.update_status = UpdateUiStatus::Available(version);
+                            refresh_update_texts(ctx);
                         }
                         UpdateThreadResult::Check(Err(error)) => {
                             ctx.update_busy = false;
                             ctx.pending_update = None;
                             ctx.status_color = COLOR_STATUS_ERROR;
-                            set_text(ctx.status_label, &format!("Fehler: {error}"));
-                            set_text(ctx.update_button, "Jetzt nach Updates suchen");
-                            invalidate(ctx.update_button);
-                            invalidate(ctx.status_label);
+                            ctx.update_status = UpdateUiStatus::CheckError(error);
+                            refresh_update_texts(ctx);
                         }
                         UpdateThreadResult::Install(Ok(())) => {
                             ctx.update_busy = false;
                             ctx.status_color = COLOR_STATUS_OK;
-                            set_text(
-                                ctx.status_label,
-                                "Update heruntergeladen. Rostfunk wird beendet...",
-                            );
+                            ctx.update_status = UpdateUiStatus::Downloaded;
+                            refresh_update_texts(ctx);
                             let _ = unsafe {
                                 PostMessageW(Some(ctx.owner), WM_APP_QUIT, WPARAM(0), LPARAM(0))
                             };
-                            ctx.result = None;
                             ctx.done = true;
                         }
                         UpdateThreadResult::Install(Err(error)) => {
                             ctx.update_busy = false;
                             ctx.status_color = COLOR_STATUS_ERROR;
-                            set_text(ctx.status_label, &format!("Fehler: {error}"));
-                            set_text(ctx.update_button, "Update installieren");
-                            invalidate(ctx.update_button);
-                            invalidate(ctx.status_label);
+                            ctx.update_status = UpdateUiStatus::InstallError(error);
+                            refresh_update_texts(ctx);
                         }
                     }
                 }
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == DEVICE_NAME_TIMER_ID {
+                if let Some(ctx) = dialog_context(hwnd) {
+                    flush_device_name(ctx, hwnd);
+                }
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             if let Some(ctx) = dialog_context(hwnd) {
-                ctx.result = None;
+                flush_device_name(ctx, hwnd);
                 ctx.done = true;
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             let key = wparam.0 as u32;
-            if key == 0x1B {
+            if key == 0x1B || key == 0x0D {
                 if let Some(ctx) = dialog_context(hwnd) {
-                    ctx.result = None;
-                    ctx.done = true;
-                }
-            } else if key == 0x0D {
-                if let Some(ctx) = dialog_context(hwnd) {
-                    save_from_controls(ctx);
+                    flush_device_name(ctx, hwnd);
                     ctx.done = true;
                 }
             }
@@ -1044,6 +1266,12 @@ unsafe extern "system" fn settings_window_proc(
         }
         WM_DESTROY => {
             if let Some(ctx) = dialog_context(hwnd) {
+                if ctx.device_timer_active {
+                    unsafe {
+                        KillTimer(hwnd, DEVICE_NAME_TIMER_ID);
+                    }
+                    ctx.device_timer_active = false;
+                }
                 ctx.done = true;
             }
             LRESULT(0)

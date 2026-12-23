@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 const DEFAULT_DEVICE_NAME: &str = "Rostfunk";
 const DEFAULT_UPDATE_CHANNEL: &str = "stable";
+const DEFAULT_LANGUAGE: &str = "auto";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -12,6 +13,7 @@ pub struct Settings {
     pub start_maximized: bool,
     pub auto_check_updates: bool,
     pub update_channel: String,
+    pub language: String,
 }
 
 impl Default for Settings {
@@ -22,6 +24,7 @@ impl Default for Settings {
             start_maximized: false,
             auto_check_updates: true,
             update_channel: DEFAULT_UPDATE_CHANNEL.to_string(),
+            language: DEFAULT_LANGUAGE.to_string(),
         }
     }
 }
@@ -47,6 +50,14 @@ fn parse_channel(value: &str) -> String {
     match value.trim().to_ascii_lowercase().as_str() {
         "prerelease" => "prerelease".to_string(),
         _ => DEFAULT_UPDATE_CHANNEL.to_string(),
+    }
+}
+
+fn parse_language(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "de" => "de".to_string(),
+        "en" => "en".to_string(),
+        _ => DEFAULT_LANGUAGE.to_string(),
     }
 }
 
@@ -94,12 +105,19 @@ impl Settings {
                     settings.auto_check_updates = parse_bool(value, settings.auto_check_updates)
                 }
                 "update_channel" => settings.update_channel = parse_channel(value),
+                "language" => settings.language = parse_language(value),
                 _ => {}
             }
         }
         settings.device_name = normalize_device_name(&settings.device_name);
         settings.update_channel = parse_channel(&settings.update_channel);
+        settings.language = parse_language(&settings.language);
         settings
+    }
+
+    pub fn resolved_language(&self) -> crate::i18n::Language {
+        crate::i18n::Language::from_code(&self.language)
+            .unwrap_or_else(crate::i18n::Language::detect_system)
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -111,13 +129,15 @@ impl Settings {
         }
         let device_name = normalize_device_name(&self.device_name);
         let update_channel = parse_channel(&self.update_channel);
+        let language = parse_language(&self.language);
         let content = format!(
-            "device_name={}\nfocus_on_connect={}\nstart_maximized={}\nauto_check_updates={}\n# stable or prerelease\nupdate_channel={}\n",
+            "device_name={}\nfocus_on_connect={}\nstart_maximized={}\nauto_check_updates={}\n# stable or prerelease\nupdate_channel={}\n# auto, de, or en\nlanguage={}\n",
             device_name,
             self.focus_on_connect,
             self.start_maximized,
             self.auto_check_updates,
             update_channel,
+            language,
         );
         fs::write(path, content)
     }

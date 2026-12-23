@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
 
 use windows::core::{Error, PCWSTR};
+
+use crate::i18n::{Language, Strings};
 use windows::Win32::Foundation::{
     GetLastError, ERROR_CLASS_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, E_FAIL,
     HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -83,6 +85,7 @@ struct SharedState {
     receiver: Mutex<Option<mpsc::Receiver<TrayAction>>>,
     connected: AtomicBool,
     update_version: Mutex<Option<String>>,
+    language: Mutex<Language>,
 }
 
 static TRAY_STATE: OnceLock<Weak<SharedState>> = OnceLock::new();
@@ -98,18 +101,24 @@ unsafe impl Send for Tray {}
 unsafe impl Sync for Tray {}
 
 impl Tray {
-    pub fn new(_owner: HWND) -> Result<Self, Error> {
+    pub fn new(_owner: HWND, language: Language) -> Result<Self, Error> {
         let (sender, receiver) = mpsc::channel();
         let state = Arc::new(SharedState {
             sender,
             receiver: Mutex::new(Some(receiver)),
             connected: AtomicBool::new(false),
             update_version: Mutex::new(None),
+            language: Mutex::new(language),
         });
 
         TRAY_STATE
             .set(Arc::downgrade(&state))
-            .map_err(|_| Error::new(E_FAIL, "Tray wurde bereits initialisiert"))?;
+            .map_err(|_| {
+                Error::new(
+                    E_FAIL,
+                    Strings::for_language(language).tray_already_initialized,
+                )
+            })?;
 
         let hwnd = create_tray_window()?;
         add_icon(hwnd)?;
@@ -148,6 +157,14 @@ impl Tray {
         *guard = version;
     }
 
+    pub fn set_language(&self, language: Language) {
+        let mut guard = self
+            .state
+            .language
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = language;
+    }
 }
 
 pub fn open_in_default_editor(path: &std::path::Path) -> Result<(), Error> {
@@ -295,13 +312,17 @@ fn show_context_menu(hwnd: HWND) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    let language = *state
+        .language
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let menu = match unsafe { CreatePopupMenu() } {
         Ok(menu) => menu,
         Err(_) => return,
     };
 
-    let built = build_menu(menu, connected, update_version.as_deref());
+    let built = build_menu(menu, connected, update_version.as_deref(), language);
     if built.is_err() {
         let _ = unsafe { DestroyMenu(menu) };
         return;
@@ -352,13 +373,15 @@ fn build_menu(
     menu: HMENU,
     connected: bool,
     update_version: Option<&str>,
+    language: Language,
 ) -> Result<(), Error> {
-    let status_text = if connected {
-        "Status: Verbunden"
-    } else {
-        "Status: Bereit"
-    };
-    append_menu(menu, MF_STRING | MF_GRAYED, ID_STATUS, status_text)?;
+    let strings = Strings::for_language(language);
+    append_menu(
+        menu,
+        MF_STRING | MF_GRAYED,
+        ID_STATUS,
+        strings.status(connected),
+    )?;
     append_separator(menu)?;
 
     let disconnect_flags = if connected {
@@ -370,16 +393,16 @@ fn build_menu(
         menu,
         disconnect_flags,
         ID_DISCONNECT,
-        "Verbindung trennen",
+        strings.disconnect,
     )?;
     append_separator(menu)?;
-    append_menu(menu, MF_STRING, ID_OPEN_SETTINGS, "Einstellungen...")?;
+    append_menu(menu, MF_STRING, ID_OPEN_SETTINGS, strings.open_settings)?;
     if let Some(version) = update_version {
-        let label = format!("Update installieren (v{version})");
+        let label = strings.install_update(version);
         append_menu(menu, MF_STRING, ID_INSTALL_UPDATE, &label)?;
     }
     append_separator(menu)?;
-    append_menu(menu, MF_STRING, ID_QUIT, "Beenden")?;
+    append_menu(menu, MF_STRING, ID_QUIT, strings.quit)?;
 
     Ok(())
 }

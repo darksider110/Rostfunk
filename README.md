@@ -53,6 +53,9 @@ Settings are stored in `%APPDATA%\Rostfunk\config.ini` (falling back to `./confi
 - `start_maximized`: start the mirroring window maximized (default: `false`).
 - `auto_check_updates`: automatically check for updates at startup (default: `true`).
 - `update_channel`: update channel, either `stable` (default) or `prerelease`.
+- `language`: interface language, either `auto` (default; detects the Windows UI language), `de`, or `en`.
+
+Changes in the Settings dialog are saved and applied immediately without pressing a separate save button. Renaming the AirPlay receiver is debounced while typing, and the AirPlay runtime is restarted once with the final non-empty device name.
 
 The dialog also controls Windows autostart (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
 
