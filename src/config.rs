@@ -1,0 +1,124 @@
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+const DEFAULT_DEVICE_NAME: &str = "Rostfunk";
+const DEFAULT_UPDATE_CHANNEL: &str = "stable";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub device_name: String,
+    pub focus_on_connect: bool,
+    pub start_maximized: bool,
+    pub auto_check_updates: bool,
+    pub update_channel: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            device_name: DEFAULT_DEVICE_NAME.to_string(),
+            focus_on_connect: true,
+            start_maximized: false,
+            auto_check_updates: true,
+            update_channel: DEFAULT_UPDATE_CHANNEL.to_string(),
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    match std::env::var_os("APPDATA") {
+        Some(appdata) if !appdata.is_empty() => {
+            PathBuf::from(appdata).join("Rostfunk").join("config.ini")
+        }
+        _ => PathBuf::from("config.ini"),
+    }
+}
+
+fn parse_bool(value: &str, default: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+fn parse_channel(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "prerelease" => "prerelease".to_string(),
+        _ => DEFAULT_UPDATE_CHANNEL.to_string(),
+    }
+}
+
+fn normalize_device_name(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        DEFAULT_DEVICE_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let path = config_path();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => {
+                let defaults = Settings::default();
+                let _ = defaults.save();
+                return defaults;
+            }
+        };
+
+        let mut settings = Settings::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            match key {
+                "device_name" => settings.device_name = normalize_device_name(value),
+                "focus_on_connect" => {
+                    settings.focus_on_connect = parse_bool(value, settings.focus_on_connect)
+                }
+                "start_maximized" => {
+                    settings.start_maximized = parse_bool(value, settings.start_maximized)
+                }
+                "auto_check_updates" => {
+                    settings.auto_check_updates = parse_bool(value, settings.auto_check_updates)
+                }
+                "update_channel" => settings.update_channel = parse_channel(value),
+                _ => {}
+            }
+        }
+        settings.device_name = normalize_device_name(&settings.device_name);
+        settings.update_channel = parse_channel(&settings.update_channel);
+        settings
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let device_name = normalize_device_name(&self.device_name);
+        let update_channel = parse_channel(&self.update_channel);
+        let content = format!(
+            "device_name={}\nfocus_on_connect={}\nstart_maximized={}\nauto_check_updates={}\n# stable or prerelease\nupdate_channel={}\n",
+            device_name,
+            self.focus_on_connect,
+            self.start_maximized,
+            self.auto_check_updates,
+            update_channel,
+        );
+        fs::write(path, content)
+    }
+}

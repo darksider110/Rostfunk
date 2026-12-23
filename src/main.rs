@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod config;
+mod settings_ui;
 mod tray;
 mod updater;
 mod video;
@@ -21,8 +23,12 @@ use crate::tray::{Tray, TrayAction, TrayStatus};
 use crate::updater::UpdateInfo;
 use crate::video::VideoRenderer;
 use crate::window::{Window, WindowEvent};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, MB_ICONWARNING, MB_OK, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
+};
 
-const RECEIVER_NAME: &str = "Rostfunk";
 const RECEIVER_SEED: [u8; 32] = [0x52; 32];
 
 enum AirPlayCommand {
@@ -40,20 +46,31 @@ fn log(message: impl AsRef<str>) {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let settings = config::Settings::load();
+    let device_name = Arc::new(Mutex::new(settings.device_name.clone()));
     let window = Window::create()?;
+    window.set_stream_window_behavior(settings.focus_on_connect, settings.start_maximized);
     let tray = Tray::new(window.hwnd())?;
 
     let (command_tx, command_rx) = mpsc::unbounded_channel::<AirPlayCommand>();
     let available_update: Arc<Mutex<Option<UpdateInfo>>> = Arc::new(Mutex::new(None));
 
-    spawn_airplay_thread(window, tray.clone(), command_rx, command_tx.clone())?;
+    spawn_airplay_thread(
+        window.clone(),
+        tray.clone(),
+        command_rx,
+        command_tx.clone(),
+        Arc::clone(&device_name),
+    )?;
     spawn_tray_action_thread(
-        window,
+        window.clone(),
         tray.clone(),
         command_tx,
         Arc::clone(&available_update),
+        settings.clone(),
+        Arc::clone(&device_name),
     );
-    spawn_startup_update_check(tray, available_update);
+    spawn_startup_update_check(tray, available_update, settings);
 
     window.run_message_loop();
 
@@ -66,6 +83,7 @@ fn spawn_airplay_thread(
     tray: Tray,
     commands: UnboundedReceiver<AirPlayCommand>,
     command_tx: UnboundedSender<AirPlayCommand>,
+    device_name: Arc<Mutex<String>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let builder = thread::Builder::new().name("rostfunk-airplay".to_owned());
     builder.spawn(move || {
@@ -88,11 +106,16 @@ fn spawn_airplay_thread(
                 }
             };
 
+            let current_device_name = device_name
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             let outcome = runtime.block_on(run_airplay_session(
-                window,
+                window.clone(),
                 tray.clone(),
                 &mut commands,
                 command_tx.clone(),
+                current_device_name,
                 Arc::clone(&video),
                 Arc::clone(&last_content_size),
                 Arc::clone(&active_session),
@@ -124,23 +147,53 @@ fn spawn_airplay_thread(
     Ok(())
 }
 
-fn run_update_check(tray: &Tray, available_update: &Arc<Mutex<Option<UpdateInfo>>>) {
-    if let Ok(Some(info)) = updater::check_for_update() {
-        tray.set_update_version(Some(info.version.clone()));
-        let mut guard = available_update
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(info);
-    }
+fn store_update(
+    tray: &Tray,
+    available_update: &Arc<Mutex<Option<UpdateInfo>>>,
+    info: UpdateInfo,
+) {
+    tray.set_update_version(Some(info.version.clone()));
+    let mut guard = available_update
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(info);
 }
 
-fn spawn_startup_update_check(tray: Tray, available_update: Arc<Mutex<Option<UpdateInfo>>>) {
+fn spawn_startup_update_check(
+    tray: Tray,
+    available_update: Arc<Mutex<Option<UpdateInfo>>>,
+    settings: config::Settings,
+) {
+    if !settings.auto_check_updates {
+        return;
+    }
+    let update_channel = settings.update_channel.clone();
     let _ = thread::Builder::new()
         .name("rostfunk-update-startup".to_owned())
         .spawn(move || {
             thread::sleep(Duration::from_secs(2));
-            run_update_check(&tray, &available_update);
+            if let Ok(Some(info)) = updater::check_for_update(&update_channel) {
+                store_update(&tray, &available_update, info);
+            }
         });
+}
+
+fn message_box(
+    hwnd: HWND,
+    title: &str,
+    text: &str,
+    style: MESSAGEBOX_STYLE,
+) -> MESSAGEBOX_RESULT {
+    let title = title.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let text = text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            style,
+        )
+    }
 }
 
 fn spawn_tray_action_thread(
@@ -148,31 +201,53 @@ fn spawn_tray_action_thread(
     tray: Tray,
     commands: UnboundedSender<AirPlayCommand>,
     available_update: Arc<Mutex<Option<UpdateInfo>>>,
+    settings: config::Settings,
+    device_name: Arc<Mutex<String>>,
 ) {
     let actions = tray.actions();
     let _ = thread::Builder::new()
         .name("rostfunk-tray".to_owned())
         .spawn(move || {
+            let mut settings = settings;
             while let Ok(action) = actions.recv() {
                 match action {
-                    TrayAction::ToggleAutostart => {
-                        if let Err(error) = tray.toggle_autostart() {
-                            eprintln!("[Rostfunk] Autostart konnte nicht umgeschaltet werden: {error}");
-                        }
-                    }
                     TrayAction::Disconnect => {
                         let _ = commands.send(AirPlayCommand::Disconnect);
                         let _ = window.send_event(WindowEvent::StreamStopped);
                         tray.set_status(TrayStatus::Ready);
                     }
-                    TrayAction::CheckUpdate => {
-                        let tray = tray.clone();
-                        let available_update = Arc::clone(&available_update);
-                        let _ = thread::Builder::new()
-                            .name("rostfunk-update-check".to_owned())
-                            .spawn(move || {
-                                run_update_check(&tray, &available_update);
-                            });
+                    TrayAction::OpenSettings => {
+                        if let Some(updated) =
+                            settings_ui::show_settings_dialog(window.hwnd(), &settings)
+                        {
+                            if let Err(error) = updated.save() {
+                                let text = format!(
+                                    "Einstellungen konnten nicht gespeichert werden: {error}"
+                                );
+                                let _ = message_box(
+                                    window.hwnd(),
+                                    "Rostfunk – Einstellungen",
+                                    &text,
+                                    MB_OK | MB_ICONWARNING,
+                                );
+                            }
+                            window.set_stream_window_behavior(
+                                updated.focus_on_connect,
+                                updated.start_maximized,
+                            );
+                            let old_device_name = settings.device_name.clone();
+                            let new_device_name = updated.device_name.clone();
+                            settings = updated;
+                            if new_device_name != old_device_name {
+                                *device_name
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    new_device_name;
+                                let _ = commands.send(AirPlayCommand::Disconnect);
+                                let _ = window.send_event(WindowEvent::StreamStopped);
+                                tray.set_status(TrayStatus::Ready);
+                            }
+                        }
                     }
                     TrayAction::InstallUpdate => {
                         let info = available_update
@@ -212,12 +287,13 @@ async fn run_airplay_session(
     tray: Tray,
     commands: &mut UnboundedReceiver<AirPlayCommand>,
     command_tx: UnboundedSender<AirPlayCommand>,
+    device_name: String,
     video: Arc<Mutex<Option<VideoRenderer>>>,
     last_content_size: Arc<Mutex<Option<(u32, u32)>>>,
     active_session: Arc<AtomicBool>,
 ) -> Result<SessionOutcome, Box<dyn std::error::Error + Send + Sync>> {
     let renderer: Arc<dyn Renderer> = Arc::new(AirPlayRenderer {
-        window,
+        window: window.clone(),
         tray: tray.clone(),
         video: Arc::clone(&video),
         last_content_size,
@@ -225,7 +301,7 @@ async fn run_airplay_session(
         commands: command_tx,
     });
 
-    let mut config = Config::new(RECEIVER_NAME, RECEIVER_SEED, renderer);
+    let mut config = Config::new(&device_name, RECEIVER_SEED, renderer);
     let on_remote_control: RemoteControlCallback = Arc::new(|dacp_id, active_remote| {
         log(format!(
             "Eingehende Verbindung (DACP-ID: {dacp_id}, Active-Remote: {active_remote})"
@@ -370,7 +446,7 @@ impl Renderer for AirPlayRenderer {
         }
 
         Ok(Box::new(VideoStreamBridge {
-            window: self.window,
+            window: self.window.clone(),
             tray: self.tray.clone(),
             video: Arc::clone(&self.video),
             last_content_size: Arc::clone(&self.last_content_size),

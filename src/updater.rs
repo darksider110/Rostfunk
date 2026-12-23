@@ -6,11 +6,15 @@ use std::process::{Command, Stdio};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RELEASES_URL: &str = "https://api.github.com/repos/darksider110/Rostfunk/releases/latest";
+const PRERELEASE_RELEASES_URL: &str =
+    "https://api.github.com/repos/darksider110/Rostfunk/releases?per_page=5";
+const SHA256SUMS_NAME: &str = "SHA256SUMS.txt";
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
     pub version: String,
     pub download_url: String,
+    pub sha256: Option<String>,
 }
 
 fn github_token() -> Option<String> {
@@ -49,6 +53,7 @@ fn run_curl(args: &[String], token: Option<&str>) -> Option<std::process::Output
 
 enum Json {
     Str(String),
+    Bool(bool),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
     Other,
@@ -65,6 +70,13 @@ impl Json {
     fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(value) => Some(*value),
             _ => None,
         }
     }
@@ -112,11 +124,11 @@ impl<'a> Parser<'a> {
             b'{' => self.parse_object(),
             b't' => {
                 self.expect_literal(b"true")?;
-                Some(Json::Other)
+                Some(Json::Bool(true))
             }
             b'f' => {
                 self.expect_literal(b"false")?;
-                Some(Json::Other)
+                Some(Json::Bool(false))
             }
             b'n' => {
                 self.expect_literal(b"null")?;
@@ -338,8 +350,99 @@ fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
-pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
-    let token = github_token();
+fn asset_url<'a>(asset: &'a Json, token: Option<&str>) -> Option<&'a str> {
+    if token.is_some() {
+        asset
+            .get("url")
+            .and_then(Json::as_str)
+            .or_else(|| asset.get("browser_download_url").and_then(Json::as_str))
+    } else {
+        asset
+            .get("browser_download_url")
+            .and_then(Json::as_str)
+            .or_else(|| asset.get("url").and_then(Json::as_str))
+    }
+}
+
+fn find_asset<'a>(assets: &'a [Json], name: &str) -> Option<&'a Json> {
+    assets.iter().find(|item| {
+        item.get("name")
+            .and_then(Json::as_str)
+            .is_some_and(|asset_name| asset_name.eq_ignore_ascii_case(name))
+    })
+}
+
+fn parse_sha256sums(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(name) = parts.next() else { continue };
+        let name = name.trim_start_matches('*');
+        if name.eq_ignore_ascii_case("rostfunk.exe")
+            && hash.len() == 64
+            && hash.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn fetch_asset_text(url: &str, token: Option<&str>) -> Option<String> {
+    let mut args = vec![
+        "-sS".to_string(),
+        "-f".to_string(),
+        "-L".to_string(),
+        "--connect-timeout".to_string(),
+        "5".to_string(),
+        "--max-time".to_string(),
+        "15".to_string(),
+        "-H".to_string(),
+        "User-Agent: Rostfunk".to_string(),
+        "-H".to_string(),
+        "Accept: application/octet-stream".to_string(),
+    ];
+    if token.is_some() {
+        args.push("-K".to_string());
+        args.push("-".to_string());
+    }
+    args.push(url.to_string());
+    let output = run_curl(&args, token)?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn release_to_update(root: &Json, token: Option<&str>) -> Option<UpdateInfo> {
+    let tag = root.get("tag_name").and_then(Json::as_str)?;
+    let version = trim_version_prefix(tag).to_string();
+    if !is_newer(&version, env!("CARGO_PKG_VERSION")) {
+        return None;
+    }
+    let assets = root.get("assets").and_then(Json::as_arr)?;
+    let asset = find_asset(assets, "rostfunk.exe")?;
+    let download_url = asset_url(asset, token)?;
+    if download_url.is_empty() {
+        return None;
+    }
+    let sha256 = find_asset(assets, SHA256SUMS_NAME)
+        .and_then(|sums| asset_url(sums, token))
+        .filter(|url| !url.is_empty())
+        .and_then(|url| fetch_asset_text(url, token))
+        .and_then(|text: String| parse_sha256sums(text.as_str()));
+    Some(UpdateInfo {
+        version,
+        download_url: download_url.to_string(),
+        sha256,
+    })
+}
+
+fn request_releases(url: &str, token: Option<&str>) -> Option<(String, String)> {
     let mut args = vec![
         "-sS".to_string(),
         "-L".to_string(),
@@ -358,58 +461,63 @@ pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
     }
     args.push("-w".to_string());
     args.push("\n%{http_code}".to_string());
-    args.push(RELEASES_URL.to_string());
+    args.push(url.to_string());
 
-    let output = match run_curl(&args, token.as_deref()) {
-        Some(output) => output,
-        None => return Ok(None),
-    };
+    let output = run_curl(&args, token)?;
     if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let (body, status) = text.rsplit_once('\n')?;
+    Some((body.to_string(), status.trim().to_string()))
+}
+
+pub fn check_for_update(channel: &str) -> Result<Option<UpdateInfo>, String> {
+    let token = github_token();
+    let prerelease = channel.trim().eq_ignore_ascii_case("prerelease");
+
+    if prerelease {
+        let Some((body, status)) = request_releases(PRERELEASE_RELEASES_URL, token.as_deref())
+        else {
+            return Ok(None);
+        };
+        if status != "200" {
+            return Ok(None);
+        }
+        let Some(root) = Parser::new(&body).parse_document() else {
+            return Ok(None);
+        };
+        let Some(releases) = root.as_arr() else {
+            return Ok(None);
+        };
+        let mut best: Option<((u64, u64, u64), UpdateInfo)> = None;
+        for release in releases {
+            if release.get("draft").and_then(Json::as_bool).unwrap_or(false) {
+                continue;
+            }
+            let Some(info) = release_to_update(release, token.as_deref()) else {
+                continue;
+            };
+            let Some(parsed) = parse_semver(&info.version) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(best_version, _)| parsed > *best_version) {
+                best = Some((parsed, info));
+            }
+        }
+        return Ok(best.map(|(_, info)| info));
+    }
+
+    let Some((body, status)) = request_releases(RELEASES_URL, token.as_deref()) else {
+        return Ok(None);
+    };
+    if status != "200" {
         return Ok(None);
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let Some((body, status)) = text.rsplit_once('\n') else {
+    let Some(root) = Parser::new(&body).parse_document() else {
         return Ok(None);
     };
-    if status.trim() != "200" {
-        return Ok(None);
-    }
-    let Some(root) = Parser::new(body).parse_document() else {
-        return Ok(None);
-    };
-    let Some(tag) = root.get("tag_name").and_then(Json::as_str) else {
-        return Ok(None);
-    };
-    let version = trim_version_prefix(tag).to_string();
-    if !is_newer(&version, env!("CARGO_PKG_VERSION")) {
-        return Ok(None);
-    }
-    let Some(assets) = root.get("assets").and_then(Json::as_arr) else {
-        return Ok(None);
-    };
-    let asset = assets.iter().find(|item| {
-        item.get("name")
-            .and_then(Json::as_str)
-            .is_some_and(|name| name.eq_ignore_ascii_case("rostfunk.exe"))
-    });
-    let Some(asset) = asset else {
-        return Ok(None);
-    };
-    let download_url = if token.is_some() {
-        asset
-            .get("url")
-            .and_then(Json::as_str)
-            .or_else(|| asset.get("browser_download_url").and_then(Json::as_str))
-    } else {
-        asset
-            .get("browser_download_url")
-            .and_then(Json::as_str)
-            .or_else(|| asset.get("url").and_then(Json::as_str))
-    };
-    match download_url {
-        Some(url) if !url.is_empty() => Ok(Some(UpdateInfo { version, download_url: url.to_string() })),
-        _ => Ok(None),
-    }
+    Ok(release_to_update(&root, token.as_deref()))
 }
 
 fn sanitize_version(version: &str) -> String {
@@ -451,6 +559,32 @@ if ($replaced -and (Test-Path -LiteralPath $TargetExe)) {
 
 fn remove_quietly(path: &PathBuf) {
     let _ = fs::remove_file(path);
+}
+
+fn verify_sha256(path: &PathBuf) -> Result<String, String> {
+    let mut cmd = Command::new("certutil.exe");
+    cmd.args(["-hashfile"]);
+    cmd.arg(path);
+    cmd.arg("SHA256");
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = cmd
+        .output()
+        .map_err(|_| "failed to launch certutil.exe".to_string())?;
+    if !output.status.success() {
+        return Err("certutil.exe failed while computing SHA256".to_string());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.len() == 64 && line.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Ok(line.to_ascii_lowercase());
+        }
+    }
+    Err("failed to parse SHA256 from certutil.exe output".to_string())
 }
 
 pub fn download_and_schedule_replace(info: &UpdateInfo) -> Result<(), String> {
@@ -507,6 +641,20 @@ pub fn download_and_schedule_replace(info: &UpdateInfo) -> Result<(), String> {
     if &header != b"MZ" {
         remove_quietly(&new_exe);
         return Err("downloaded update is not a valid executable".to_string());
+    }
+
+    if let Some(expected) = info.sha256.as_deref() {
+        match verify_sha256(&new_exe) {
+            Ok(actual) if actual.eq_ignore_ascii_case(expected.trim()) => {}
+            Ok(_) => {
+                remove_quietly(&new_exe);
+                return Err("downloaded update failed SHA256 verification".to_string());
+            }
+            Err(error) => {
+                remove_quietly(&new_exe);
+                return Err(error);
+            }
+        }
     }
 
     fs::write(&script_path, updater_script()).map_err(|_| {
