@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::Settings;
 use crate::i18n::{Language, Strings};
-use crate::updater::{self, UpdateInfo};
+use crate::updater::{self, StagedUpdate, UpdateInfo, UpdateProgress};
 
 mod controls;
 mod theme;
@@ -44,10 +44,11 @@ pub(crate) const ID_UPDATE_BUTTON: i32 = 108;
 pub(crate) const ID_LANGUAGE_COMBO: i32 = 109;
 pub(crate) const ID_DONE_BUTTON: i32 = 110;
 pub(crate) const ID_AUDIO_COMBO: i32 = 111;
+pub(crate) const ID_UPDATE_PROGRESS: i32 = 112;
+pub(crate) const ID_AUTO_INSTALL_CHECK: i32 = 113;
 pub(super) const AUDIO_COMBO_VISIBLE_ROWS: usize = 5;
 
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 50;
-const WM_APP_QUIT: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const EM_SETMARGINS: u32 = 0x00D3;
@@ -55,6 +56,7 @@ const EC_LEFTMARGIN: u32 = 0x0001;
 const EC_RIGHTMARGIN: u32 = 0x0002;
 const SS_CENTERIMAGE: u32 = 0x0200;
 const SS_ENDELLIPSIS: u32 = 0x4000;
+const SS_OWNERDRAW: u32 = 0x0000_000D;
 
 const TME_LEAVE: u32 = 0x0002;
 const CBN_SELCHANGE: u32 = 1;
@@ -64,6 +66,7 @@ const EN_CHANGE: u32 = 0x0300;
 const EN_KILLFOCUS: u32 = 0x0200;
 const WM_TIMER: u32 = 0x0113;
 const DEVICE_NAME_TIMER_ID: usize = 1;
+const PROGRESS_TIMER_ID: usize = 2;
 const DEVICE_NAME_DEBOUNCE_MS: u32 = 600;
 
 #[link(name = "kernel32")]
@@ -136,7 +139,8 @@ struct TrackMouseEventStruct {
 
 enum UpdateThreadResult {
     Check(Result<Option<UpdateInfo>, String>),
-    Install(Result<(), String>),
+    Progress(UpdateProgress),
+    Download(Result<StagedUpdate, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -146,13 +150,13 @@ enum UpdateUiStatus {
     UpToDate,
     Available(String),
     CheckError(String),
-    Downloading,
+    Downloading { downloaded: u64, total: Option<u64> },
+    Verifying,
     InstallError(String),
-    Downloaded,
+    Downloaded(String),
 }
 
 struct DialogContext {
-    owner: HWND,
     dpi: u32,
     font: *mut c_void,
     header_font: *mut c_void,
@@ -164,6 +168,7 @@ struct DialogContext {
     focus_check: HWND,
     max_check: HWND,
     auto_check: HWND,
+    auto_install_check: HWND,
     autostart_check: HWND,
     combo: HWND,
     combo_old_proc: isize,
@@ -179,6 +184,7 @@ struct DialogContext {
     status_label: HWND,
     update_button: HWND,
     update_old_proc: isize,
+    progress_bar: HWND,
     done_button: HWND,
     done_old_proc: isize,
     open_config_button: HWND,
@@ -188,14 +194,18 @@ struct DialogContext {
     focus_on_connect: bool,
     start_maximized: bool,
     auto_check_updates: bool,
+    auto_install_updates: bool,
     autostart: bool,
     device_name: String,
     device_timer_active: bool,
     on_change_data: *mut c_void,
     on_change: unsafe fn(*mut c_void, &Settings),
     pending_update: Option<UpdateInfo>,
+    staged_update: Option<StagedUpdate>,
     update_busy: bool,
+    progress_phase: u64,
     done: bool,
+    install_finished: bool,
 }
 
 impl DialogContext {
@@ -212,7 +222,13 @@ fn scale(dpi: u32, value: i32) -> i32 {
     ((value as f64) * (dpi as f64) / 96.0).round() as i32
 }
 
-pub fn show_settings_dialog<F>(owner: HWND, current: &Settings, mut on_change: F)
+pub fn show_settings_dialog<F>(
+    owner: HWND,
+    current: &Settings,
+    initial_update: Option<UpdateInfo>,
+    initial_staged: Option<StagedUpdate>,
+    mut on_change: F,
+) -> bool
 where
     F: FnMut(&Settings),
 {
@@ -242,7 +258,7 @@ where
     unsafe {
         let atom = RegisterClassW(&window_class);
         if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-            return;
+            return false;
         }
     }
 
@@ -253,7 +269,7 @@ where
     let (font, header_font, check_font) = create_dialog_fonts(dpi);
 
     let dlg_width = s(496);
-    let dlg_height = s(572);
+    let dlg_height = s(628);
     let mut owner_rect = RECT::default();
     let mut pos_x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - dlg_width) / 2;
     let mut pos_y = (unsafe { GetSystemMetrics(SM_CYSCREEN) } - dlg_height) / 2;
@@ -289,7 +305,7 @@ where
                 DeleteObject(header_font);
                 DeleteObject(check_font);
             }
-            return;
+            return false;
         }
     };
 
@@ -489,12 +505,25 @@ where
         instance,
         font,
     );
+    let auto_install_check = create_control(
+        "BUTTON",
+        strings.auto_install_check,
+        owner_draw_style,
+        s(32),
+        s(418),
+        s(416),
+        s(24),
+        dlg,
+        ID_AUTO_INSTALL_CHECK,
+        instance,
+        font,
+    );
     let update_button = create_control(
         "BUTTON",
         strings.update_search_button,
         owner_draw_style,
         s(32),
-        s(428),
+        s(452),
         s(190),
         s(30),
         dlg,
@@ -507,11 +536,24 @@ where
         "",
         status_style,
         s(232),
-        s(428),
+        s(452),
         s(216),
         s(30),
         dlg,
         0,
+        instance,
+        font,
+    );
+    let progress_bar = create_control(
+        "STATIC",
+        "",
+        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | SS_OWNERDRAW),
+        s(32),
+        s(488),
+        s(416),
+        s(14),
+        dlg,
+        ID_UPDATE_PROGRESS,
         instance,
         font,
     );
@@ -520,7 +562,7 @@ where
         strings.open_config_button,
         owner_draw_style,
         s(16),
-        s(498),
+        s(554),
         s(150),
         s(28),
         dlg,
@@ -533,7 +575,7 @@ where
         strings.done_button,
         owner_draw_style,
         s(376),
-        s(498),
+        s(554),
         s(88),
         s(28),
         dlg,
@@ -648,8 +690,20 @@ where
     );
 
     let autostart = crate::tray::is_autostart_enabled();
+    let (initial_status, initial_status_color) = if let Some(staged) = &initial_staged {
+        (
+            UpdateUiStatus::Downloaded(staged.version.clone()),
+            COLOR_STATUS_OK,
+        )
+    } else if let Some(info) = &initial_update {
+        (
+            UpdateUiStatus::Available(info.version.clone()),
+            COLOR_STATUS_UPDATE,
+        )
+    } else {
+        (UpdateUiStatus::Idle, COLOR_TEXT_SECONDARY)
+    };
     let mut ctx = Box::new(DialogContext {
-        owner,
         dpi,
         font,
         header_font,
@@ -661,6 +715,7 @@ where
         focus_check,
         max_check,
         auto_check,
+        auto_install_check,
         autostart_check,
         combo,
         combo_old_proc: 0,
@@ -672,27 +727,32 @@ where
         audio_device_labels,
         audio_combo_scroll,
         language,
-        update_status: UpdateUiStatus::Idle,
+        update_status: initial_status,
         status_label,
         update_button,
         update_old_proc: 0,
+        progress_bar,
         done_button,
         done_old_proc: 0,
         open_config_button,
         open_config_old_proc: 0,
         hovered_button: HWND::default(),
-        status_color: COLOR_TEXT_SECONDARY,
+        status_color: initial_status_color,
         focus_on_connect: current.focus_on_connect,
         start_maximized: current.start_maximized,
         auto_check_updates: current.auto_check_updates,
+        auto_install_updates: current.auto_install_updates,
         autostart,
         device_name: current.device_name.clone(),
         device_timer_active: false,
         on_change_data,
         on_change: invoke_change::<F>,
-        pending_update: None,
+        pending_update: initial_update,
+        staged_update: initial_staged,
         update_busy: false,
+        progress_phase: 0,
         done: false,
+        install_finished: false,
     });
     let ctx_ptr = &mut *ctx as *mut DialogContext;
     unsafe {
@@ -759,7 +819,7 @@ where
         let _ = SetForegroundWindow(owner);
     }
 
-
+    ctx.install_finished
 }
 
 fn create_control(
@@ -860,38 +920,53 @@ fn read_audio_device(ctx: &DialogContext) -> String {
 
 fn refresh_update_texts(ctx: &mut DialogContext) {
     let strings = Strings::for_language(ctx.language);
-    let (status, button) = match &ctx.update_status {
-        UpdateUiStatus::Idle => (String::new(), strings.update_search_button),
+    let (status, button): (String, String) = match &ctx.update_status {
+        UpdateUiStatus::Idle => (
+            String::new(),
+            strings.update_search_button.to_string(),
+        ),
         UpdateUiStatus::Searching => (
             strings.update_searching_status.to_string(),
-            strings.update_searching_button,
+            strings.update_searching_button.to_string(),
         ),
         UpdateUiStatus::UpToDate => (
             strings.update_up_to_date(env!("CARGO_PKG_VERSION")),
-            strings.update_search_button,
+            strings.update_search_button.to_string(),
         ),
-        UpdateUiStatus::Available(version) => {
-            (strings.update_available(version), strings.update_install_button)
-        }
-        UpdateUiStatus::CheckError(error) => {
-            (strings.update_error(error), strings.update_search_button)
-        }
-        UpdateUiStatus::Downloading => (
+        UpdateUiStatus::Available(version) => (
+            strings.update_available(version),
+            strings.download_update(version),
+        ),
+        UpdateUiStatus::CheckError(error) => (
+            strings.update_error(error),
+            strings.update_search_button.to_string(),
+        ),
+        UpdateUiStatus::Downloading { .. } => (
             strings.update_downloading_status.to_string(),
-            strings.update_installing_button,
+            strings.update_downloading_button.to_string(),
+        ),
+        UpdateUiStatus::Verifying => (
+            strings.update_verifying_status.to_string(),
+            strings.update_verifying_button.to_string(),
         ),
         UpdateUiStatus::InstallError(error) => {
-            (strings.update_error(error), strings.update_install_button)
+            let button = ctx
+                .pending_update
+                .as_ref()
+                .map(|info| strings.download_update(&info.version))
+                .unwrap_or_else(|| strings.update_search_button.to_string());
+            (strings.update_error(error), button)
         }
-        UpdateUiStatus::Downloaded => (
-            strings.update_downloaded.to_string(),
-            strings.update_install_button,
+        UpdateUiStatus::Downloaded(version) => (
+            strings.update_ready_status.to_string(),
+            strings.install_now(version),
         ),
     };
     set_text(ctx.status_label, &status);
-    set_text(ctx.update_button, button);
+    set_text(ctx.update_button, &button);
     invalidate(ctx.status_label);
     invalidate(ctx.update_button);
+    invalidate(ctx.progress_bar);
 }
 
 fn apply_language(ctx: &mut DialogContext, dlg: HWND) {
@@ -903,6 +978,7 @@ fn apply_language(ctx: &mut DialogContext, dlg: HWND) {
     set_text(ctx.focus_check, strings.focus_check);
     set_text(ctx.max_check, strings.maximize_check);
     set_text(ctx.auto_check, strings.auto_update_check);
+    set_text(ctx.auto_install_check, strings.auto_install_check);
     set_text(ctx.autostart_check, strings.autostart_check);
     set_text(ctx.open_config_button, strings.open_config_button);
     set_text(ctx.done_button, strings.done_button);
@@ -912,11 +988,13 @@ fn apply_language(ctx: &mut DialogContext, dlg: HWND) {
         ctx.focus_check,
         ctx.max_check,
         ctx.auto_check,
+        ctx.auto_install_check,
         ctx.autostart_check,
         ctx.update_button,
         ctx.open_config_button,
         ctx.done_button,
         ctx.status_label,
+        ctx.progress_bar,
         ctx.combo,
         ctx.language_combo,
         ctx.audio_combo,
@@ -954,12 +1032,17 @@ fn start_update_search(ctx: &mut DialogContext, dlg: HWND) {
     if ctx.update_busy {
         return;
     }
-    let channel = read_channel(ctx.combo);
     ctx.update_busy = true;
     ctx.pending_update = None;
+    ctx.staged_update = None;
+    ctx.progress_phase = 0;
+    unsafe {
+        KillTimer(dlg, PROGRESS_TIMER_ID);
+    }
     ctx.status_color = COLOR_TEXT_SECONDARY;
     ctx.update_status = UpdateUiStatus::Searching;
     refresh_update_texts(ctx);
+    let channel = read_channel(ctx.combo);
     let dlg_addr = dlg.0 as isize;
     let _ = thread::Builder::new()
         .name("rostfunk-settings-update-check".to_owned())
@@ -972,23 +1055,37 @@ fn start_update_search(ctx: &mut DialogContext, dlg: HWND) {
         });
 }
 
-fn start_update_install(ctx: &mut DialogContext, dlg: HWND, info: UpdateInfo) {
+fn start_update_download(ctx: &mut DialogContext, dlg: HWND, info: UpdateInfo) {
     if ctx.update_busy {
         return;
     }
     ctx.update_busy = true;
+    ctx.pending_update = Some(info.clone());
+    ctx.staged_update = None;
+    ctx.progress_phase = 0;
     ctx.status_color = COLOR_STATUS_UPDATE;
-    ctx.update_status = UpdateUiStatus::Downloading;
+    ctx.update_status = UpdateUiStatus::Downloading {
+        downloaded: 0,
+        total: info.size,
+    };
     refresh_update_texts(ctx);
+    unsafe {
+        SetTimer(
+            dlg,
+            PROGRESS_TIMER_ID,
+            40,
+            ptr::null(),
+        );
+    }
     let dlg_addr = dlg.0 as isize;
     let _ = thread::Builder::new()
-        .name("rostfunk-settings-update-install".to_owned())
+        .name("rostfunk-settings-update-download".to_owned())
         .spawn(move || {
-            let result = updater::download_and_schedule_replace(&info);
-            post_update_result(
-                HWND(dlg_addr as *mut c_void),
-                UpdateThreadResult::Install(result),
-            );
+            let hwnd = HWND(dlg_addr as *mut c_void);
+            let result = updater::download_and_verify_update(&info, |progress| {
+                post_update_result(hwnd, UpdateThreadResult::Progress(progress));
+            });
+            post_update_result(hwnd, UpdateThreadResult::Download(result));
         });
 }
 
@@ -1006,6 +1103,7 @@ fn current_settings(ctx: &DialogContext) -> Settings {
         focus_on_connect: ctx.focus_on_connect,
         start_maximized: ctx.start_maximized,
         auto_check_updates: ctx.auto_check_updates,
+        auto_install_updates: ctx.auto_install_updates,
         update_channel: read_channel(ctx.combo),
         language: read_language(ctx.language_combo),
         audio_output_device: read_audio_device(ctx),
@@ -1276,6 +1374,7 @@ unsafe extern "system" fn settings_window_proc(
                 let on_card = control == ctx.focus_check
                     || control == ctx.max_check
                     || control == ctx.auto_check
+                    || control == ctx.auto_install_check
                     || control == ctx.autostart_check
                     || control == ctx.update_button;
                 unsafe {
@@ -1333,6 +1432,11 @@ unsafe extern "system" fn settings_window_proc(
                     invalidate(ctx.auto_check);
                     emit_change(ctx);
                 }
+                ID_AUTO_INSTALL_CHECK => {
+                    ctx.auto_install_updates = !ctx.auto_install_updates;
+                    invalidate(ctx.auto_install_check);
+                    emit_change(ctx);
+                }
                 ID_AUTOSTART_CHECK => {
                     ctx.autostart = !ctx.autostart;
                     invalidate(ctx.autostart_check);
@@ -1369,8 +1473,23 @@ unsafe extern "system" fn settings_window_proc(
                     }
                 }
                 ID_UPDATE_BUTTON => {
-                    if let Some(info) = ctx.pending_update.clone() {
-                        start_update_install(ctx, hwnd, info);
+                    if ctx.update_busy {
+                        // ignore while a check or download is running
+                    } else if let Some(staged) = ctx.staged_update.clone() {
+                        match updater::schedule_replace(&staged) {
+                            Ok(()) => {
+                                flush_device_name(ctx, hwnd);
+                                ctx.install_finished = true;
+                                ctx.done = true;
+                            }
+                            Err(error) => {
+                                ctx.status_color = COLOR_STATUS_ERROR;
+                                ctx.update_status = UpdateUiStatus::InstallError(error);
+                                refresh_update_texts(ctx);
+                            }
+                        }
+                    } else if let Some(info) = ctx.pending_update.clone() {
+                        start_update_download(ctx, hwnd, info);
                     } else {
                         start_update_search(ctx, hwnd);
                     }
@@ -1407,18 +1526,38 @@ unsafe extern "system" fn settings_window_proc(
                             ctx.update_status = UpdateUiStatus::CheckError(error);
                             refresh_update_texts(ctx);
                         }
-                        UpdateThreadResult::Install(Ok(())) => {
+                        UpdateThreadResult::Progress(progress) => match progress {
+                            UpdateProgress::Downloading { downloaded, total } => {
+                                if ctx.update_busy {
+                                    ctx.update_status =
+                                        UpdateUiStatus::Downloading { downloaded, total };
+                                    refresh_update_texts(ctx);
+                                }
+                            }
+                            UpdateProgress::Verifying => {
+                                if ctx.update_busy {
+                                    ctx.update_status = UpdateUiStatus::Verifying;
+                                    refresh_update_texts(ctx);
+                                }
+                            }
+                        },
+                        UpdateThreadResult::Download(Ok(staged)) => {
                             ctx.update_busy = false;
+                            unsafe {
+                                KillTimer(hwnd, PROGRESS_TIMER_ID);
+                            }
+                            ctx.pending_update = None;
+                            let version = staged.version.clone();
+                            ctx.staged_update = Some(staged);
                             ctx.status_color = COLOR_STATUS_OK;
-                            ctx.update_status = UpdateUiStatus::Downloaded;
+                            ctx.update_status = UpdateUiStatus::Downloaded(version);
                             refresh_update_texts(ctx);
-                            let _ = unsafe {
-                                PostMessageW(Some(ctx.owner), WM_APP_QUIT, WPARAM(0), LPARAM(0))
-                            };
-                            ctx.done = true;
                         }
-                        UpdateThreadResult::Install(Err(error)) => {
+                        UpdateThreadResult::Download(Err(error)) => {
                             ctx.update_busy = false;
+                            unsafe {
+                                KillTimer(hwnd, PROGRESS_TIMER_ID);
+                            }
                             ctx.status_color = COLOR_STATUS_ERROR;
                             ctx.update_status = UpdateUiStatus::InstallError(error);
                             refresh_update_texts(ctx);
@@ -1432,6 +1571,16 @@ unsafe extern "system" fn settings_window_proc(
             if wparam.0 == DEVICE_NAME_TIMER_ID {
                 if let Some(ctx) = dialog_context(hwnd) {
                     flush_device_name(ctx, hwnd);
+                }
+            } else if wparam.0 == PROGRESS_TIMER_ID {
+                if let Some(ctx) = dialog_context(hwnd) {
+                    if matches!(
+                        ctx.update_status,
+                        UpdateUiStatus::Downloading { .. } | UpdateUiStatus::Verifying
+                    ) {
+                        ctx.progress_phase = ctx.progress_phase.wrapping_add(1);
+                        invalidate(ctx.progress_bar);
+                    }
                 }
             }
             LRESULT(0)
@@ -1454,7 +1603,11 @@ unsafe extern "system" fn settings_window_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            unsafe {
+                KillTimer(hwnd, PROGRESS_TIMER_ID);
+            }
             if let Some(ctx) = dialog_context(hwnd) {
+                flush_device_name(ctx, hwnd);
                 if ctx.device_timer_active {
                     unsafe {
                         KillTimer(hwnd, DEVICE_NAME_TIMER_ID);
