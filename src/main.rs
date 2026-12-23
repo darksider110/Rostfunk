@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod i18n;
 mod settings_ui;
 mod tray;
 mod updater;
@@ -19,6 +20,7 @@ use rust_airplay::{
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+use crate::i18n::Strings;
 use crate::tray::{Tray, TrayAction, TrayStatus};
 use crate::updater::UpdateInfo;
 use crate::video::VideoRenderer;
@@ -50,7 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device_name = Arc::new(Mutex::new(settings.device_name.clone()));
     let window = Window::create()?;
     window.set_stream_window_behavior(settings.focus_on_connect, settings.start_maximized);
-    let tray = Tray::new(window.hwnd())?;
+    let tray = Tray::new(window.hwnd(), settings.resolved_language())?;
 
     let (command_tx, command_rx) = mpsc::unbounded_channel::<AirPlayCommand>();
     let available_update: Arc<Mutex<Option<UpdateInfo>>> = Arc::new(Mutex::new(None));
@@ -217,27 +219,27 @@ fn spawn_tray_action_thread(
                         tray.set_status(TrayStatus::Ready);
                     }
                     TrayAction::OpenSettings => {
-                        if let Some(updated) =
-                            settings_ui::show_settings_dialog(window.hwnd(), &settings)
-                        {
+                        let current = settings.clone();
+                        let mut on_change = |updated: &config::Settings| {
                             if let Err(error) = updated.save() {
-                                let text = format!(
-                                    "Einstellungen konnten nicht gespeichert werden: {error}"
-                                );
+                                let strings =
+                                    Strings::for_language(updated.resolved_language());
+                                let text = strings.save_error(&error.to_string());
                                 let _ = message_box(
                                     window.hwnd(),
-                                    "Rostfunk – Einstellungen",
+                                    strings.main_settings_title,
                                     &text,
                                     MB_OK | MB_ICONWARNING,
                                 );
                             }
+                            tray.set_language(updated.resolved_language());
                             window.set_stream_window_behavior(
                                 updated.focus_on_connect,
                                 updated.start_maximized,
                             );
                             let old_device_name = settings.device_name.clone();
                             let new_device_name = updated.device_name.clone();
-                            settings = updated;
+                            settings = updated.clone();
                             if new_device_name != old_device_name {
                                 *device_name
                                     .lock()
@@ -247,7 +249,12 @@ fn spawn_tray_action_thread(
                                 let _ = window.send_event(WindowEvent::StreamStopped);
                                 tray.set_status(TrayStatus::Ready);
                             }
-                        }
+                        };
+                        settings_ui::show_settings_dialog(
+                            window.hwnd(),
+                            &current,
+                            &mut on_change,
+                        );
                     }
                     TrayAction::InstallUpdate => {
                         let info = available_update

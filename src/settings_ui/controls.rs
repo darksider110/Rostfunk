@@ -2,14 +2,15 @@ use std::ffi::c_void;
 use std::ptr;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, CB_GETCURSEL, IDCANCEL, IDOK,
-};
+use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, CB_GETCURSEL};
+
+use crate::i18n::Strings;
 
 use super::theme::*;
 use super::{
     read_text, DialogContext, ID_AUTO_CHECK, ID_AUTOSTART_CHECK, ID_CHANNEL_COMBO,
-    ID_FOCUS_CHECK, ID_MAXIMIZED_CHECK, ID_OPEN_CONFIG_BUTTON, ID_UPDATE_BUTTON,
+    ID_DONE_BUTTON, ID_FOCUS_CHECK, ID_LANGUAGE_COMBO, ID_MAXIMIZED_CHECK,
+    ID_OPEN_CONFIG_BUTTON, ID_UPDATE_BUTTON,
 };
 
 const ODS_SELECTED: u32 = 0x0001;
@@ -29,7 +30,6 @@ struct DrawItemStruct {
 
 #[derive(Clone, Copy)]
 enum ButtonKind {
-    Primary,
     Accent,
     Secondary,
     Subtle,
@@ -55,7 +55,18 @@ pub(super) fn draw_combo_closed(ctx: &DialogContext, combo: HWND, hdc: *mut c_vo
         COLOR_COMBO_BORDER,
     );
     let selection = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None) }.0;
-    let label = if selection == 1 { "prerelease" } else { "stable" };
+    let label = if combo == ctx.language_combo {
+        let strings = Strings::for_language(ctx.language);
+        match selection {
+            1 => strings.language_de,
+            2 => strings.language_en,
+            _ => strings.language_auto,
+        }
+    } else if selection == 1 {
+        "prerelease"
+    } else {
+        "stable"
+    };
     let mut text_rect = RECT {
         left: rect.left + ctx.s(12),
         top: rect.top,
@@ -165,16 +176,6 @@ fn draw_button(
     }
 
     let (fill_color, border_color, text_color) = match kind {
-        ButtonKind::Primary => {
-            let fill = if pressed {
-                COLOR_ACCENT_PRESSED
-            } else if hovered {
-                COLOR_ACCENT_HOVER
-            } else {
-                COLOR_ACCENT
-            };
-            (fill, fill, COLOR_WHITE)
-        }
         ButtonKind::Accent => {
             let fill = if pressed {
                 COLOR_ACCENT_PRESSED
@@ -237,7 +238,19 @@ fn draw_combo_item(ctx: &DialogContext, dis: &DrawItemStruct) {
         FillRect(hdc, &rect, brush);
         DeleteObject(brush);
     }
-    let label = if dis.item_id == 1 {
+    let label = if dis.hwnd_item == ctx.language_combo {
+        let strings = Strings::for_language(ctx.language);
+        let item = if dis.item_id == u32::MAX {
+            unsafe { SendMessageW(ctx.language_combo, CB_GETCURSEL, None, None) }.0 as u32
+        } else {
+            dis.item_id
+        };
+        match item {
+            1 => strings.language_de,
+            2 => strings.language_en,
+            _ => strings.language_auto,
+        }
+    } else if dis.item_id == 1 {
         "prerelease"
     } else if dis.item_id == 0 {
         "stable"
@@ -270,12 +283,8 @@ pub(super) unsafe fn handle_draw_item(ctx: &DialogContext, lparam: LPARAM) {
         ID_MAXIMIZED_CHECK => draw_checkbox(ctx, dis, ctx.start_maximized),
         ID_AUTO_CHECK => draw_checkbox(ctx, dis, ctx.auto_check_updates),
         ID_AUTOSTART_CHECK => draw_checkbox(ctx, dis, ctx.autostart),
-        ID_CHANNEL_COMBO => draw_combo_item(ctx, dis),
-        id if id == IDOK.0 => {
-            let hovered = ctx.hovered_button == dis.hwnd_item;
-            draw_button(ctx, dis, ButtonKind::Primary, hovered, ctx.bg_brush)
-        }
-        id if id == IDCANCEL.0 => {
+        ID_CHANNEL_COMBO | ID_LANGUAGE_COMBO => draw_combo_item(ctx, dis),
+        ID_DONE_BUTTON => {
             let hovered = ctx.hovered_button == dis.hwnd_item;
             draw_button(ctx, dis, ButtonKind::Secondary, hovered, ctx.bg_brush)
         }
@@ -341,7 +350,7 @@ if unsafe {
     };
     draw_text_font(
         hdc,
-        "VERBINDUNG & FENSTER",
+        ctx.strings().section_connection,
         &mut header1,
         COLOR_TEXT_MUTED,
         ctx.header_font,
@@ -355,7 +364,7 @@ if unsafe {
     };
     draw_text_font(
         hdc,
-        "SYSTEM & UPDATES",
+        ctx.strings().section_system,
         &mut header2,
         COLOR_TEXT_MUTED,
         ctx.header_font,
@@ -384,7 +393,7 @@ if unsafe {
     };
     draw_text_font(
         hdc,
-        "Empfängername (AirPlay)",
+        ctx.strings().device_name_label,
         &mut name_label,
         COLOR_TEXT_SECONDARY,
         ctx.font,
@@ -406,13 +415,27 @@ if unsafe {
     let mut channel_label = RECT {
         left: ctx.s(32),
         top: ctx.s(237),
+        right: ctx.s(270),
+        bottom: ctx.s(255),
+    };
+    draw_text_font(
+        hdc,
+        ctx.strings().channel_label,
+        &mut channel_label,
+        COLOR_TEXT_SECONDARY,
+        ctx.font,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let mut language_label = RECT {
+        left: ctx.s(282),
+        top: ctx.s(237),
         right: ctx.s(448),
         bottom: ctx.s(255),
     };
     draw_text_font(
         hdc,
-        "Update-Kanal",
-        &mut channel_label,
+        ctx.strings().language_label,
+        &mut language_label,
         COLOR_TEXT_SECONDARY,
         ctx.font,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
