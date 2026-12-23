@@ -16,10 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CBS_OWNERDRAWFIXED, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU,
     IDI_APPLICATION, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEMOVE, WM_NCPAINT, WM_PAINT,
-    WM_SETFONT, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CONTROLPARENT,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WINDOW_EX_STYLE,
-    WINDOW_STYLE,
+    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCPAINT, WM_PAINT, WM_SETFONT, WM_VSCROLL, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_APPWINDOW, WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
 use crate::config::Settings;
@@ -43,6 +43,8 @@ pub(crate) const ID_AUTOSTART_CHECK: i32 = 107;
 pub(crate) const ID_UPDATE_BUTTON: i32 = 108;
 pub(crate) const ID_LANGUAGE_COMBO: i32 = 109;
 pub(crate) const ID_DONE_BUTTON: i32 = 110;
+pub(crate) const ID_AUDIO_COMBO: i32 = 111;
+pub(super) const AUDIO_COMBO_VISIBLE_ROWS: usize = 5;
 
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 50;
 const WM_APP_QUIT: u32 = WM_APP + 3;
@@ -56,6 +58,8 @@ const SS_ENDELLIPSIS: u32 = 0x4000;
 
 const TME_LEAVE: u32 = 0x0002;
 const CBN_SELCHANGE: u32 = 1;
+const CB_GETDROPPEDSTATE: u32 = 0x0157;
+const CB_SETMINVISIBLE: u32 = 0x1701;
 const EN_CHANGE: u32 = 0x0300;
 const EN_KILLFOCUS: u32 = 0x0200;
 const WM_TIMER: u32 = 0x0113;
@@ -165,6 +169,11 @@ struct DialogContext {
     combo_old_proc: isize,
     language_combo: HWND,
     language_combo_old_proc: isize,
+    audio_combo: HWND,
+    audio_combo_old_proc: isize,
+    audio_device_ids: Vec<String>,
+    audio_device_labels: Vec<String>,
+    audio_combo_scroll: usize,
     language: Language,
     update_status: UpdateUiStatus,
     status_label: HWND,
@@ -244,7 +253,7 @@ where
     let (font, header_font, check_font) = create_dialog_fonts(dpi);
 
     let dlg_width = s(496);
-    let dlg_height = s(517);
+    let dlg_height = s(572);
     let mut owner_rect = RECT::default();
     let mut pos_x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - dlg_width) / 2;
     let mut pos_y = (unsafe { GetSystemMetrics(SM_CYSCREEN) } - dlg_height) / 2;
@@ -343,7 +352,7 @@ where
         "",
         combo_style,
         s(32),
-        s(257),
+        s(312),
         s(220),
         s(170),
         dlg,
@@ -371,7 +380,7 @@ where
         "",
         combo_style,
         s(282),
-        s(257),
+        s(312),
         s(166),
         s(170),
         dlg,
@@ -394,12 +403,46 @@ where
         );
     }
 
+    let audio_combo = create_control(
+        "COMBOBOX",
+        "",
+        WINDOW_STYLE(combo_style.0 | WS_VSCROLL.0),
+        s(32),
+        s(137),
+        s(416),
+        s(30 + 28 * AUDIO_COMBO_VISIBLE_ROWS as i32),
+        dlg,
+        ID_AUDIO_COMBO,
+        instance,
+        font,
+    );
+    unsafe {
+        SendMessageW(
+            audio_combo,
+            CB_SETITEMHEIGHT,
+            Some(WPARAM((-1isize) as usize)),
+            Some(LPARAM(s(30) as isize)),
+        );
+        SendMessageW(
+            audio_combo,
+            CB_SETITEMHEIGHT,
+            Some(WPARAM(0)),
+            Some(LPARAM(s(28) as isize)),
+        );
+        SendMessageW(
+            audio_combo,
+            CB_SETMINVISIBLE,
+            Some(WPARAM(AUDIO_COMBO_VISIBLE_ROWS)),
+            None,
+        );
+    }
+
     let focus_check = create_control(
         "BUTTON",
         strings.focus_check,
         owner_draw_style,
         s(32),
-        s(119),
+        s(177),
         s(416),
         s(24),
         dlg,
@@ -412,7 +455,7 @@ where
         strings.maximize_check,
         owner_draw_style,
         s(32),
-        s(149),
+        s(207),
         s(416),
         s(24),
         dlg,
@@ -425,7 +468,7 @@ where
         strings.auto_update_check,
         owner_draw_style,
         s(32),
-        s(303),
+        s(358),
         s(416),
         s(24),
         dlg,
@@ -438,7 +481,7 @@ where
         strings.autostart_check,
         owner_draw_style,
         s(32),
-        s(333),
+        s(388),
         s(416),
         s(24),
         dlg,
@@ -451,7 +494,7 @@ where
         strings.update_search_button,
         owner_draw_style,
         s(32),
-        s(373),
+        s(428),
         s(190),
         s(30),
         dlg,
@@ -464,7 +507,7 @@ where
         "",
         status_style,
         s(232),
-        s(373),
+        s(428),
         s(216),
         s(30),
         dlg,
@@ -477,7 +520,7 @@ where
         strings.open_config_button,
         owner_draw_style,
         s(16),
-        s(443),
+        s(498),
         s(150),
         s(28),
         dlg,
@@ -490,7 +533,7 @@ where
         strings.done_button,
         owner_draw_style,
         s(376),
-        s(443),
+        s(498),
         s(88),
         s(28),
         dlg,
@@ -562,6 +605,48 @@ where
         );
     }
 
+    let mut audio_device_ids = vec![String::new()];
+    let mut audio_device_labels = vec![strings.audio_output_default.to_string()];
+    for device in crate::audio::list_output_devices() {
+        audio_device_ids.push(device.id);
+        audio_device_labels.push(device.name);
+    }
+    let saved_audio_device = current.audio_output_device.trim().to_string();
+    let audio_index = if saved_audio_device.is_empty() {
+        0
+    } else if let Some(index) = audio_device_ids
+        .iter()
+        .position(|id| id == &saved_audio_device)
+    {
+        index
+    } else {
+        audio_device_ids.push(saved_audio_device);
+        audio_device_labels.push(strings.audio_output_unavailable.to_string());
+        audio_device_ids.len() - 1
+    };
+    unsafe {
+        for label in &audio_device_labels {
+            let wide_label = wide(label);
+            SendMessageW(
+                audio_combo,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(wide_label.as_ptr() as isize)),
+            );
+        }
+        SendMessageW(
+            audio_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(audio_index)),
+            None,
+        );
+    }
+    let audio_combo_scroll = audio_index.min(
+        audio_device_labels
+            .len()
+            .saturating_sub(AUDIO_COMBO_VISIBLE_ROWS),
+    );
+
     let autostart = crate::tray::is_autostart_enabled();
     let mut ctx = Box::new(DialogContext {
         owner,
@@ -581,6 +666,11 @@ where
         combo_old_proc: 0,
         language_combo,
         language_combo_old_proc: 0,
+        audio_combo,
+        audio_combo_old_proc: 0,
+        audio_device_ids,
+        audio_device_labels,
+        audio_combo_scroll,
         language,
         update_status: UpdateUiStatus::Idle,
         status_label,
@@ -613,6 +703,12 @@ where
         SetWindowLongPtrW(language_combo, GWLP_USERDATA, ctx_ptr as isize);
         ctx.language_combo_old_proc = SetWindowLongPtrW(
             language_combo,
+            GWLP_WNDPROC,
+            combo_subclass_proc as *const () as isize,
+        );
+        SetWindowLongPtrW(audio_combo, GWLP_USERDATA, ctx_ptr as isize);
+        ctx.audio_combo_old_proc = SetWindowLongPtrW(
+            audio_combo,
             GWLP_WNDPROC,
             combo_subclass_proc as *const () as isize,
         );
@@ -751,6 +847,17 @@ fn read_language(combo: HWND) -> String {
     }
 }
 
+fn read_audio_device(ctx: &DialogContext) -> String {
+    let selection = unsafe { SendMessageW(ctx.audio_combo, CB_GETCURSEL, None, None) }.0;
+    if selection < 0 {
+        return String::new();
+    }
+    ctx.audio_device_ids
+        .get(selection as usize)
+        .cloned()
+        .unwrap_or_default()
+}
+
 fn refresh_update_texts(ctx: &mut DialogContext) {
     let strings = Strings::for_language(ctx.language);
     let (status, button) = match &ctx.update_status {
@@ -789,6 +896,9 @@ fn refresh_update_texts(ctx: &mut DialogContext) {
 
 fn apply_language(ctx: &mut DialogContext, dlg: HWND) {
     let strings = Strings::for_language(ctx.language);
+    if let Some(first) = ctx.audio_device_labels.first_mut() {
+        *first = strings.audio_output_default.to_string();
+    }
     set_text(dlg, strings.settings_title);
     set_text(ctx.focus_check, strings.focus_check);
     set_text(ctx.max_check, strings.maximize_check);
@@ -809,6 +919,7 @@ fn apply_language(ctx: &mut DialogContext, dlg: HWND) {
         ctx.status_label,
         ctx.combo,
         ctx.language_combo,
+        ctx.audio_combo,
     ] {
         invalidate(hwnd);
     }
@@ -897,6 +1008,7 @@ fn current_settings(ctx: &DialogContext) -> Settings {
         auto_check_updates: ctx.auto_check_updates,
         update_channel: read_channel(ctx.combo),
         language: read_language(ctx.language_combo),
+        audio_output_device: read_audio_device(ctx),
     }
 }
 
@@ -1006,6 +1118,13 @@ unsafe extern "system" fn combo_subclass_proc(
     let Some(ctx) = dialog_context(hwnd) else {
         return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     };
+    let old_proc = if hwnd == ctx.language_combo {
+        ctx.language_combo_old_proc
+    } else if hwnd == ctx.audio_combo {
+        ctx.audio_combo_old_proc
+    } else {
+        ctx.combo_old_proc
+    };
     match message {
         WM_ERASEBKGND => LRESULT(1),
         WM_NCPAINT => LRESULT(0),
@@ -1020,14 +1139,79 @@ unsafe extern "system" fn combo_subclass_proc(
             }
             LRESULT(0)
         }
-        _ => {
-            let old_proc = if hwnd == ctx.language_combo {
-                ctx.language_combo_old_proc
+        WM_MOUSEWHEEL if hwnd == ctx.audio_combo => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            let step = if delta > 0 {
+                -1isize
+            } else if delta < 0 {
+                1isize
             } else {
-                ctx.combo_old_proc
+                0isize
             };
-            unsafe { CallWindowProcW(old_proc, hwnd, message, wparam, lparam) }
+            let len = ctx.audio_device_labels.len();
+            if len > 0 && step != 0 {
+                let current =
+                    unsafe { SendMessageW(hwnd, CB_GETCURSEL, None, None) }.0;
+                let next = (current + step).clamp(0, (len - 1) as isize);
+                unsafe {
+                    SendMessageW(hwnd, CB_SETCURSEL, Some(WPARAM(next as usize)), None);
+                }
+                ctx.audio_combo_scroll = controls::clamp_audio_scroll(ctx, next);
+                invalidate(hwnd);
+            }
+            LRESULT(0)
         }
+        WM_VSCROLL if hwnd == ctx.audio_combo => {
+            let code = (wparam.0 & 0xFFFF) as u32;
+            if code == 4 || code == 5 {
+                let position = ((wparam.0 >> 16) & 0xFFFF) as isize;
+                ctx.audio_combo_scroll = controls::clamp_audio_scroll(ctx, position);
+            } else {
+                let delta = match code {
+                    0 => -1isize,
+                    1 => 1isize,
+                    2 => -(AUDIO_COMBO_VISIBLE_ROWS as isize),
+                    3 => AUDIO_COMBO_VISIBLE_ROWS as isize,
+                    _ => 0,
+                };
+                let current = ctx.audio_combo_scroll as isize;
+                ctx.audio_combo_scroll = controls::clamp_audio_scroll(ctx, current + delta);
+            }
+            invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_KEYDOWN if hwnd == ctx.audio_combo => {
+            let key = wparam.0 as u32;
+            if key == 0x26 || key == 0x28 || key == 0x21 || key == 0x22 {
+                let dropped =
+                    unsafe { SendMessageW(hwnd, CB_GETDROPPEDSTATE, None, None) }.0 != 0;
+                if dropped {
+                    let delta = match key {
+                        0x26 => -1isize,
+                        0x28 => 1isize,
+                        0x21 => -(AUDIO_COMBO_VISIBLE_ROWS as isize),
+                        0x22 => AUDIO_COMBO_VISIBLE_ROWS as isize,
+                        _ => 0,
+                    };
+                    let current = ctx.audio_combo_scroll as isize;
+                    ctx.audio_combo_scroll = controls::clamp_audio_scroll(ctx, current + delta);
+                    invalidate(hwnd);
+                    LRESULT(0)
+                } else {
+                    let result =
+                        unsafe { CallWindowProcW(old_proc, hwnd, message, wparam, lparam) };
+                    let selection =
+                        unsafe { SendMessageW(hwnd, CB_GETCURSEL, None, None) }.0;
+                    if selection >= 0 {
+                        ctx.audio_combo_scroll = controls::clamp_audio_scroll(ctx, selection);
+                    }
+                    result
+                }
+            } else {
+                unsafe { CallWindowProcW(old_proc, hwnd, message, wparam, lparam) }
+            }
+        }
+        _ => unsafe { CallWindowProcW(old_proc, hwnd, message, wparam, lparam) },
     }
 }
 
@@ -1176,6 +1360,11 @@ unsafe extern "system" fn settings_window_proc(
                             _ => Language::detect_system(),
                         };
                         apply_language(ctx, hwnd);
+                        emit_change(ctx);
+                    }
+                }
+                ID_AUDIO_COMBO => {
+                    if notification == CBN_SELCHANGE {
                         emit_change(ctx);
                     }
                 }

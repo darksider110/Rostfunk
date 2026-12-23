@@ -1,15 +1,16 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use windows::core::{Error, PCWSTR};
 
 use crate::i18n::{Language, Strings};
 use windows::Win32::Foundation::{
     GetLastError, ERROR_CLASS_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, E_FAIL,
-    HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
@@ -21,17 +22,44 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
-    LoadIconW, PostMessageW, SetForegroundWindow, TrackPopupMenu, HMENU, HWND_MESSAGE,
-    IDI_APPLICATION, MENU_ITEM_FLAGS, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    LoadIconW, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu,
+    HICON, HMENU, HWND_MESSAGE, HWND_TOPMOST, IDI_APPLICATION, MENU_ITEM_FLAGS, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU,
-    SW_SHOWNORMAL, WM_NULL, WM_RBUTTONUP, WS_POPUP,
+    WM_LBUTTONDOWN, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const TRAY_ID: u32 = 1;
 const WM_TRAY_ICON: u32 = WM_APP + 10;
+const WM_SHOW_TOAST: u32 = WM_APP + 11;
 const TRAY_WINDOW_CLASS: &str = "RostfunkTrayWindowClass";
 const TRAY_WINDOW_TITLE: &str = "RostfunkTray";
+const TOAST_WINDOW_CLASS: &str = "RostfunkToastWindowClass";
 const TOOLTIP: &str = "Rostfunk";
+const TOAST_TIMER_ID: usize = 1;
+const TOAST_WIDTH: i32 = 380;
+const TOAST_MARGIN: i32 = 16;
+
+const COLOR_TOAST_BG: u32 = 0x002A221E; // #1E222A
+const COLOR_TOAST_BORDER: u32 = 0x004A3D36; // #363D4A
+const COLOR_TOAST_TITLE: u32 = 0x00F8F5F3; // #F3F5F8
+const COLOR_TOAST_BODY: u32 = 0x00CCC0B8; // #B8C0CC
+
+const DT_LEFT: u32 = 0x0000;
+const DT_VCENTER: u32 = 0x0004;
+const DT_WORDBREAK: u32 = 0x0010;
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_CALCRECT: u32 = 0x0400;
+const DT_NOPREFIX: u32 = 0x0800;
+const DT_END_ELLIPSIS: u32 = 0x8000;
+const TRANSPARENT: i32 = 1;
+const SPI_GETWORKAREA: u32 = 48;
+
+static TOAST_HWND: AtomicIsize = AtomicIsize::new(0);
+static TOAST_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static TOAST_TITLE: Mutex<String> = Mutex::new(String::new());
+static TOAST_BODY: Mutex<String> = Mutex::new(String::new());
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_NAME: &str = "Rostfunk";
@@ -50,6 +78,76 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn RegisterClassW(window_class: *const WndClassW) -> u16;
+    fn GetDC(hwnd: HWND) -> *mut c_void;
+    fn ReleaseDC(hwnd: HWND, hdc: *mut c_void) -> i32;
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+    fn SetTimer(hwnd: HWND, id_event: usize, elapse: u32, timer_func: *const c_void) -> usize;
+    fn KillTimer(hwnd: HWND, id_event: usize) -> i32;
+    fn InvalidateRect(hwnd: HWND, rect: *const RECT, erase: i32) -> i32;
+    fn BeginPaint(hwnd: HWND, paint: *mut PaintStruct) -> *mut c_void;
+    fn EndPaint(hwnd: HWND, paint: *const PaintStruct) -> i32;
+    fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> i32;
+    fn SystemParametersInfoW(
+        uiaction: u32,
+        uiparam: u32,
+        pvparam: *mut c_void,
+        fwinini: u32,
+    ) -> i32;
+    fn DrawIconEx(
+        hdc: *mut c_void,
+        x: i32,
+        y: i32,
+        hicon: *mut c_void,
+        cx: i32,
+        cy: i32,
+        istep: u32,
+        hbrflickerfree: *mut c_void,
+        flags: u32,
+    ) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn CreateFontW(
+        c_height: i32,
+        c_width: i32,
+        c_escapement: i32,
+        c_orientation: i32,
+        c_weight: i32,
+        b_italic: u32,
+        b_underline: u32,
+        b_strike_out: u32,
+        i_char_set: u32,
+        i_out_precision: u32,
+        i_clip_precision: u32,
+        i_quality: u32,
+        i_pitch_and_family: u32,
+        psz_face_name: *const u16,
+    ) -> *mut c_void;
+    fn CreateSolidBrush(color: u32) -> *mut c_void;
+    fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
+    fn DeleteObject(ho: *mut c_void) -> i32;
+    fn FillRect(hdc: *mut c_void, rect: *const RECT, brush: *mut c_void) -> i32;
+    fn FrameRect(hdc: *mut c_void, rect: *const RECT, brush: *mut c_void) -> i32;
+    fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+    fn DrawTextW(
+        hdc: *mut c_void,
+        text: *const u16,
+        count: i32,
+        rect: *mut RECT,
+        format: u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: *mut c_void,
+    f_erase: i32,
+    rc_paint: RECT,
+    f_restore: i32,
+    f_inc_update: i32,
+    rgb_reserved: [u8; 32],
 }
 
 #[repr(C)]
@@ -86,6 +184,8 @@ struct SharedState {
     connected: AtomicBool,
     update_version: Mutex<Option<String>>,
     language: Mutex<Language>,
+    last_notification: Mutex<Option<Instant>>,
+    pending_toast: Mutex<Option<(String, String)>>,
 }
 
 static TRAY_STATE: OnceLock<Weak<SharedState>> = OnceLock::new();
@@ -109,6 +209,8 @@ impl Tray {
             connected: AtomicBool::new(false),
             update_version: Mutex::new(None),
             language: Mutex::new(language),
+            last_notification: Mutex::new(None),
+            pending_toast: Mutex::new(None),
         });
 
         TRAY_STATE
@@ -164,6 +266,323 @@ impl Tray {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = language;
+    }
+
+    pub fn language(&self) -> Language {
+        *self
+            .state
+            .language
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn notify_info(&self, title: &str, body: &str) {
+        const COOLDOWN: Duration = Duration::from_secs(15);
+        {
+            let mut last = self
+                .state
+                .last_notification
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            if let Some(previous) = *last {
+                if now.duration_since(previous) < COOLDOWN {
+                    return;
+                }
+            }
+            *last = Some(now);
+        }
+        {
+            let mut pending = self
+                .state
+                .pending_toast
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *pending = Some((title.to_string(), body.to_string()));
+        }
+        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_SHOW_TOAST, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+fn show_pending_toast() {
+    let Some(state) = TRAY_STATE.get().and_then(Weak::upgrade) else {
+        return;
+    };
+    let Some((title, body)) = state
+        .pending_toast
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    else {
+        return;
+    };
+    show_toast(title, body);
+}
+
+fn ensure_toast_window() -> Option<HWND> {
+    let existing = TOAST_HWND.load(Ordering::SeqCst);
+    if existing != 0 {
+        return Some(HWND(existing as *mut c_void));
+    }
+    if !TOAST_CLASS_REGISTERED.load(Ordering::SeqCst) {
+        let class_name = wide(TOAST_WINDOW_CLASS);
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(ptr::null()) });
+        let window_class = WndClassW {
+            style: 0,
+            window_proc: toast_window_proc,
+            class_extra: 0,
+            window_extra: 0,
+            instance,
+            icon: ptr::null_mut(),
+            cursor: ptr::null_mut(),
+            background_brush: ptr::null_mut(),
+            menu_name: ptr::null(),
+            class_name: class_name.as_ptr(),
+        };
+        unsafe {
+            let atom = RegisterClassW(&window_class);
+            if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                eprintln!("[Rostfunk] Toast-Fensterklasse konnte nicht registriert werden");
+                return None;
+            }
+        }
+        TOAST_CLASS_REGISTERED.store(true, Ordering::SeqCst);
+    }
+    let class_name = wide(TOAST_WINDOW_CLASS);
+    let title = wide("Rostfunk");
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(ptr::null()) });
+    let created = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            TOAST_WIDTH,
+            120,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    };
+    match created {
+        Ok(hwnd) => {
+            TOAST_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+            Some(hwnd)
+        }
+        Err(error) => {
+            eprintln!("[Rostfunk] Toast-Fenster konnte nicht erstellt werden: {error:?}");
+            None
+        }
+    }
+}
+
+fn create_toast_font(height: i32, weight: i32) -> *mut c_void {
+    let face = wide("Segoe UI");
+    unsafe {
+        CreateFontW(
+            -height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr(),
+        )
+    }
+}
+
+fn show_toast(title: String, body: String) {
+    {
+        *TOAST_TITLE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = title;
+        *TOAST_BODY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = body;
+    }
+    let Some(hwnd) = ensure_toast_window() else {
+        return;
+    };
+    let raw_dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if raw_dpi == 0 { 96 } else { raw_dpi };
+    let s = |value: i32| ((value as f64) * (dpi as f64) / 96.0).round() as i32;
+    let width = s(TOAST_WIDTH);
+    let margin = s(TOAST_MARGIN);
+    let padding = s(16);
+    let icon_offset = s(34);
+    let title_height = s(24);
+    let gap = s(6);
+
+    let body = TOAST_BODY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let body_wide = wide(&body);
+    let hdc = unsafe { GetDC(HWND::default()) };
+    let mut body_height = s(18);
+    if !hdc.is_null() {
+        let font = create_toast_font(s(14), 400);
+        unsafe {
+            let old_font = SelectObject(hdc, font);
+            SetBkMode(hdc, TRANSPARENT);
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: width - padding * 2 - icon_offset,
+                bottom: 0,
+            };
+            DrawTextW(
+                hdc,
+                body_wide.as_ptr(),
+                -1,
+                &mut rect,
+                DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old_font);
+            DeleteObject(font);
+            ReleaseDC(HWND::default(), hdc);
+            body_height = rect.bottom.max(s(18));
+        }
+    }
+    let height = s(14) + title_height + gap + body_height + s(14);
+
+    let mut work = RECT::default();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut work as *mut RECT as *mut c_void,
+            0,
+        );
+    }
+    let x = (work.right - width - margin).max(work.left);
+    let y = (work.bottom - height - margin).max(work.top);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = InvalidateRect(hwnd, ptr::null(), 1);
+        let _ = KillTimer(hwnd, TOAST_TIMER_ID);
+        SetTimer(hwnd, TOAST_TIMER_ID, 5000, ptr::null());
+    }
+}
+
+fn paint_toast(hwnd: HWND) {
+    let mut paint: PaintStruct = unsafe { std::mem::zeroed() };
+    let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+    if hdc.is_null() {
+        return;
+    }
+    let mut rect = RECT::default();
+    unsafe {
+        GetClientRect(hwnd, &mut rect);
+        let bg = CreateSolidBrush(COLOR_TOAST_BG);
+        FillRect(hdc, &rect, bg);
+        DeleteObject(bg);
+        let border = CreateSolidBrush(COLOR_TOAST_BORDER);
+        FrameRect(hdc, &rect, border);
+        DeleteObject(border);
+    }
+    let raw_dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if raw_dpi == 0 { 96 } else { raw_dpi };
+    let s = |value: i32| ((value as f64) * (dpi as f64) / 96.0).round() as i32;
+    let title_font = create_toast_font(s(16), 600);
+    let body_font = create_toast_font(s(14), 400);
+    let title = TOAST_TITLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let body = TOAST_BODY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let title_wide = wide(&title);
+    let body_wide = wide(&body);
+    let icon = load_app_icon().ok();
+    unsafe {
+        if let Some(icon) = icon {
+            DrawIconEx(
+                hdc,
+                rect.left + s(16),
+                rect.top + s(14),
+                icon.0,
+                s(24),
+                s(24),
+                0,
+                ptr::null_mut(),
+                3, // DI_NORMAL
+            );
+        }
+        SetBkMode(hdc, TRANSPARENT);
+        let old_font = SelectObject(hdc, title_font);
+        SetTextColor(hdc, COLOR_TOAST_TITLE);
+        let mut title_rect = RECT {
+            left: rect.left + s(16) + s(34),
+            top: rect.top + s(14),
+            right: rect.right - s(16),
+            bottom: rect.top + s(14) + s(24),
+        };
+        DrawTextW(
+            hdc,
+            title_wide.as_ptr(),
+            -1,
+            &mut title_rect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        SelectObject(hdc, body_font);
+        SetTextColor(hdc, COLOR_TOAST_BODY);
+        let mut body_rect = RECT {
+            left: rect.left + s(16) + s(34),
+            top: rect.top + s(14) + s(24) + s(6),
+            right: rect.right - s(16),
+            bottom: rect.bottom - s(14),
+        };
+        DrawTextW(
+            hdc,
+            body_wide.as_ptr(),
+            -1,
+            &mut body_rect,
+            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_font);
+        EndPaint(hwnd, &paint);
+        DeleteObject(title_font);
+        DeleteObject(body_font);
+    }
+}
+
+unsafe extern "system" fn toast_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_PAINT => {
+            paint_toast(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TOAST_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(hwnd, TOAST_TIMER_ID);
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            unsafe {
+                let _ = KillTimer(hwnd, TOAST_TIMER_ID);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
 }
 
@@ -236,10 +655,14 @@ fn create_tray_window() -> Result<HWND, Error> {
     }
 }
 
-fn add_icon(hwnd: HWND) -> Result<(), Error> {
+fn load_app_icon() -> Result<HICON, Error> {
     let instance = HINSTANCE(unsafe { GetModuleHandleW(ptr::null()) });
-    let icon = unsafe { LoadIconW(Some(instance), PCWSTR(1usize as *const u16)) }
-        .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) })?;
+    unsafe { LoadIconW(Some(instance), PCWSTR(1usize as *const u16)) }
+        .or_else(|_| unsafe { LoadIconW(None, IDI_APPLICATION) })
+}
+
+fn add_icon(hwnd: HWND) -> Result<(), Error> {
+    let icon = load_app_icon()?;
     let mut data = NOTIFYICONDATAW::default();
     data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     data.hWnd = hwnd;
@@ -295,6 +718,10 @@ unsafe extern "system" fn tray_window_proc(
             if notification == WM_RBUTTONUP || notification == WM_CONTEXTMENU {
                 show_context_menu(hwnd);
             }
+            LRESULT(0)
+        }
+        WM_SHOW_TOAST => {
+            show_pending_toast();
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
