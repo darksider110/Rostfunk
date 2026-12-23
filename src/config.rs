@@ -14,6 +14,7 @@ pub struct Settings {
     pub auto_check_updates: bool,
     pub update_channel: String,
     pub language: String,
+    pub audio_output_device: String,
 }
 
 impl Default for Settings {
@@ -25,6 +26,7 @@ impl Default for Settings {
             auto_check_updates: true,
             update_channel: DEFAULT_UPDATE_CHANNEL.to_string(),
             language: DEFAULT_LANGUAGE.to_string(),
+            audio_output_device: String::new(),
         }
     }
 }
@@ -106,6 +108,7 @@ impl Settings {
                 }
                 "update_channel" => settings.update_channel = parse_channel(value),
                 "language" => settings.language = parse_language(value),
+                "audio_output_device" => settings.audio_output_device = value.trim().to_string(),
                 _ => {}
             }
         }
@@ -131,13 +134,14 @@ impl Settings {
         let update_channel = parse_channel(&self.update_channel);
         let language = parse_language(&self.language);
         let content = format!(
-            "device_name={}\nfocus_on_connect={}\nstart_maximized={}\nauto_check_updates={}\n# stable or prerelease\nupdate_channel={}\n# auto, de, or en\nlanguage={}\n",
+            "device_name={}\nfocus_on_connect={}\nstart_maximized={}\nauto_check_updates={}\n# stable or prerelease\nupdate_channel={}\n# auto, de, or en\nlanguage={}\n# empty = Windows default output device\naudio_output_device={}\n",
             device_name,
             self.focus_on_connect,
             self.start_maximized,
             self.auto_check_updates,
             update_channel,
             language,
+            self.audio_output_device.trim(),
         );
         fs::write(path, content)
     }

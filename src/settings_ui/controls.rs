@@ -8,8 +8,8 @@ use crate::i18n::Strings;
 
 use super::theme::*;
 use super::{
-    read_text, DialogContext, ID_AUTO_CHECK, ID_AUTOSTART_CHECK, ID_CHANNEL_COMBO,
-    ID_DONE_BUTTON, ID_FOCUS_CHECK, ID_LANGUAGE_COMBO, ID_MAXIMIZED_CHECK,
+    read_text, DialogContext, ID_AUDIO_COMBO, ID_AUTO_CHECK, ID_AUTOSTART_CHECK,
+    ID_CHANNEL_COMBO, ID_DONE_BUTTON, ID_FOCUS_CHECK, ID_LANGUAGE_COMBO, ID_MAXIMIZED_CHECK,
     ID_OPEN_CONFIG_BUTTON, ID_UPDATE_BUTTON,
 };
 
@@ -33,6 +33,14 @@ enum ButtonKind {
     Accent,
     Secondary,
     Subtle,
+}
+
+pub(super) fn clamp_audio_scroll(ctx: &DialogContext, offset: isize) -> usize {
+    let max_scroll = ctx
+        .audio_device_labels
+        .len()
+        .saturating_sub(super::AUDIO_COMBO_VISIBLE_ROWS);
+    offset.clamp(0, max_scroll as isize) as usize
 }
 
 pub(super) fn draw_combo_closed(ctx: &DialogContext, combo: HWND, hdc: *mut c_void) {
@@ -61,6 +69,15 @@ pub(super) fn draw_combo_closed(ctx: &DialogContext, combo: HWND, hdc: *mut c_vo
             1 => strings.language_de,
             2 => strings.language_en,
             _ => strings.language_auto,
+        }
+    } else if combo == ctx.audio_combo {
+        if selection >= 0 {
+            ctx.audio_device_labels
+                .get(selection as usize)
+                .map(String::as_str)
+                .unwrap_or(ctx.strings().audio_output_default)
+        } else {
+            ctx.strings().audio_output_default
         }
     } else if selection == 1 {
         "prerelease"
@@ -250,6 +267,17 @@ fn draw_combo_item(ctx: &DialogContext, dis: &DrawItemStruct) {
             2 => strings.language_en,
             _ => strings.language_auto,
         }
+    } else if dis.hwnd_item == ctx.audio_combo {
+        let item = if dis.item_id == u32::MAX {
+            let selection = unsafe { SendMessageW(ctx.audio_combo, CB_GETCURSEL, None, None) }.0;
+            if selection >= 0 { selection as u32 } else { 0 }
+        } else {
+            dis.item_id
+        };
+        ctx.audio_device_labels
+            .get(item as usize)
+            .map(String::as_str)
+            .unwrap_or(ctx.strings().audio_output_default)
     } else if dis.item_id == 1 {
         "prerelease"
     } else if dis.item_id == 0 {
@@ -283,7 +311,7 @@ pub(super) unsafe fn handle_draw_item(ctx: &DialogContext, lparam: LPARAM) {
         ID_MAXIMIZED_CHECK => draw_checkbox(ctx, dis, ctx.start_maximized),
         ID_AUTO_CHECK => draw_checkbox(ctx, dis, ctx.auto_check_updates),
         ID_AUTOSTART_CHECK => draw_checkbox(ctx, dis, ctx.autostart),
-        ID_CHANNEL_COMBO | ID_LANGUAGE_COMBO => draw_combo_item(ctx, dis),
+        ID_CHANNEL_COMBO | ID_LANGUAGE_COMBO | ID_AUDIO_COMBO => draw_combo_item(ctx, dis),
         ID_DONE_BUTTON => {
             let hovered = ctx.hovered_button == dis.hwnd_item;
             draw_button(ctx, dis, ButtonKind::Secondary, hovered, ctx.bg_brush)
@@ -319,13 +347,13 @@ if unsafe {
         left: ctx.s(16),
         top: ctx.s(16),
         right: ctx.s(464),
-        bottom: ctx.s(188),
+        bottom: ctx.s(243),
     };
     let card2 = RECT {
         left: ctx.s(16),
-        top: ctx.s(200),
+        top: ctx.s(255),
         right: ctx.s(464),
-        bottom: ctx.s(416),
+        bottom: ctx.s(471),
     };
     fill_round_rect(
         hdc,
@@ -358,9 +386,9 @@ if unsafe {
     );
     let mut header2 = RECT {
         left: ctx.s(32),
-        top: ctx.s(211),
+        top: ctx.s(266),
         right: ctx.s(448),
-        bottom: ctx.s(227),
+        bottom: ctx.s(282),
     };
     draw_text_font(
         hdc,
@@ -372,9 +400,9 @@ if unsafe {
     );
     let mut version_label = RECT {
         left: ctx.s(320),
-        top: ctx.s(211),
+        top: ctx.s(266),
         right: ctx.s(448),
-        bottom: ctx.s(227),
+        bottom: ctx.s(282),
     };
     draw_text_font(
         hdc,
@@ -412,11 +440,25 @@ if unsafe {
         COLOR_INPUT,
         COLOR_COMBO_BORDER,
     );
+    let mut audio_label = RECT {
+        left: ctx.s(32),
+        top: ctx.s(117),
+        right: ctx.s(448),
+        bottom: ctx.s(135),
+    };
+    draw_text_font(
+        hdc,
+        ctx.strings().audio_output_label,
+        &mut audio_label,
+        COLOR_TEXT_SECONDARY,
+        ctx.font,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
     let mut channel_label = RECT {
         left: ctx.s(32),
-        top: ctx.s(237),
+        top: ctx.s(292),
         right: ctx.s(270),
-        bottom: ctx.s(255),
+        bottom: ctx.s(310),
     };
     draw_text_font(
         hdc,
@@ -428,9 +470,9 @@ if unsafe {
     );
     let mut language_label = RECT {
         left: ctx.s(282),
-        top: ctx.s(237),
+        top: ctx.s(292),
         right: ctx.s(448),
-        bottom: ctx.s(255),
+        bottom: ctx.s(310),
     };
     draw_text_font(
         hdc,
@@ -443,9 +485,9 @@ if unsafe {
 
     let divider = RECT {
         left: ctx.s(16),
-        top: ctx.s(431),
+        top: ctx.s(486),
         right: ctx.s(464),
-        bottom: ctx.s(432),
+        bottom: ctx.s(487),
     };
     unsafe {
         let brush = CreateSolidBrush(COLOR_DIVIDER);

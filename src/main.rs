@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod config;
 mod i18n;
 mod settings_ui;
@@ -12,10 +13,10 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rust_airplay::{
-    AudioConfig, AudioFrame, AudioStream, Config, RemoteControlCallback, RenderError, Renderer,
+    AudioCodec, AudioConfig, AudioStream, Config, RemoteControlCallback, RenderError, Renderer,
     VideoConfig, VideoFrame, VideoStream, Volume,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -49,6 +50,7 @@ fn log(message: impl AsRef<str>) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = config::Settings::load();
+    audio::set_output_device(Some(settings.audio_output_device.clone()));
     let device_name = Arc::new(Mutex::new(settings.device_name.clone()));
     let window = Window::create()?;
     window.set_stream_window_behavior(settings.focus_on_connect, settings.start_maximized);
@@ -237,6 +239,9 @@ fn spawn_tray_action_thread(
                                 updated.focus_on_connect,
                                 updated.start_maximized,
                             );
+                            if updated.audio_output_device != settings.audio_output_device {
+                                audio::set_output_device(Some(updated.audio_output_device.clone()));
+                            }
                             let old_device_name = settings.device_name.clone();
                             let new_device_name = updated.device_name.clone();
                             settings = updated.clone();
@@ -299,6 +304,7 @@ async fn run_airplay_session(
     last_content_size: Arc<Mutex<Option<(u32, u32)>>>,
     active_session: Arc<AtomicBool>,
 ) -> Result<SessionOutcome, Box<dyn std::error::Error + Send + Sync>> {
+    let user_disconnect = Arc::new(AtomicBool::new(false));
     let renderer: Arc<dyn Renderer> = Arc::new(AirPlayRenderer {
         window: window.clone(),
         tray: tray.clone(),
@@ -306,6 +312,7 @@ async fn run_airplay_session(
         last_content_size,
         active_session: Arc::clone(&active_session),
         commands: command_tx,
+        user_disconnect: Arc::clone(&user_disconnect),
     });
 
     let mut config = Config::new(&device_name, RECEIVER_SEED, renderer);
@@ -338,7 +345,10 @@ async fn run_airplay_session(
             }
             command = commands.recv() => {
                 match command {
-                    Some(AirPlayCommand::Disconnect) => return Ok(SessionOutcome::Restart),
+                    Some(AirPlayCommand::Disconnect) => {
+                        user_disconnect.store(true, Ordering::SeqCst);
+                        return Ok(SessionOutcome::Restart);
+                    }
                     Some(AirPlayCommand::Quit) | None => return Ok(SessionOutcome::Quit),
                 }
             }
@@ -363,6 +373,7 @@ async fn run_airplay_session(
                 }
 
                 if active_session.load(Ordering::SeqCst) && window.take_close_requested() {
+                    user_disconnect.store(true, Ordering::SeqCst);
                     let _ = window.send_event(WindowEvent::StreamStopped);
                     tray.set_status(TrayStatus::Ready);
                     return Ok(SessionOutcome::Restart);
@@ -379,6 +390,7 @@ struct AirPlayRenderer {
     last_content_size: Arc<Mutex<Option<(u32, u32)>>>,
     active_session: Arc<AtomicBool>,
     commands: UnboundedSender<AirPlayCommand>,
+    user_disconnect: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for AirPlayRenderer {
@@ -399,7 +411,21 @@ impl Renderer for AirPlayRenderer {
             config.channels,
             config.samples_per_frame
         );
-        Ok(Box::new(SilentAudioStream))
+        if config.codec == AudioCodec::Alac {
+            let strings = Strings::for_language(self.tray.language());
+            eprintln!("[Rostfunk] open_audio: ALAC (Audio-only) wird nicht unterstützt");
+            self.tray.notify_info(strings.notify_title, strings.notify_alac_body);
+            return Err(RenderError::Unavailable(
+                "ALAC audio-only stream is not supported".into(),
+            ));
+        }
+        match audio::open_stream(config, audio::output_device()) {
+            Ok(stream) => Ok(stream),
+            Err(err) => {
+                eprintln!("[Rostfunk] open_audio fehlgeschlagen: {err}");
+                Err(err)
+            }
+        }
     }
 
     fn open_video(&self, config: VideoConfig) -> Result<Box<dyn VideoStream>, RenderError> {
@@ -459,34 +485,15 @@ impl Renderer for AirPlayRenderer {
             last_content_size: Arc::clone(&self.last_content_size),
             active_session: Arc::clone(&self.active_session),
             commands: self.commands.clone(),
+            user_disconnect: Arc::clone(&self.user_disconnect),
+            started_at: Instant::now(),
             closed: AtomicBool::new(false),
             frames: AtomicU64::new(0),
         }))
     }
 
-    fn set_volume(&self, _volume: Volume) -> Result<(), RenderError> {
-        Ok(())
-    }
-}
-
-struct SilentAudioStream;
-
-impl fmt::Debug for SilentAudioStream {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("SilentAudioStream")
-    }
-}
-
-impl AudioStream for SilentAudioStream {
-    fn push(&self, _frame: AudioFrame) -> Result<(), RenderError> {
-        Ok(())
-    }
-
-    fn flush(&self) -> Result<(), RenderError> {
-        Ok(())
-    }
-
-    fn close(&self) -> Result<(), RenderError> {
+    fn set_volume(&self, volume: Volume) -> Result<(), RenderError> {
+        audio::set_volume(volume.fraction() as f32);
         Ok(())
     }
 }
@@ -498,6 +505,8 @@ struct VideoStreamBridge {
     last_content_size: Arc<Mutex<Option<(u32, u32)>>>,
     active_session: Arc<AtomicBool>,
     commands: UnboundedSender<AirPlayCommand>,
+    user_disconnect: Arc<AtomicBool>,
+    started_at: Instant,
     closed: AtomicBool,
     frames: AtomicU64,
 }
@@ -520,6 +529,15 @@ impl VideoStreamBridge {
             "[Rostfunk] Video-Stream beendet ({} Frames)",
             self.frames.load(Ordering::SeqCst)
         );
+        let elapsed = self.started_at.elapsed();
+        if !self.user_disconnect.load(Ordering::SeqCst) {
+            let strings = Strings::for_language(self.tray.language());
+            eprintln!(
+                "[Rostfunk] Verbindung vom Sender beendet nach {} ms – möglicher DRM-Schutz",
+                elapsed.as_millis()
+            );
+            self.tray.notify_info(strings.notify_title, strings.notify_short_stream_body);
+        }
         self.active_session.store(false, Ordering::SeqCst);
         let _ = self.window.send_event(WindowEvent::StreamStopped);
         self.tray.set_status(TrayStatus::Ready);
@@ -533,6 +551,7 @@ impl VideoStream for VideoStreamBridge {
         }
 
         if self.window.take_close_requested() {
+            self.user_disconnect.store(true, Ordering::SeqCst);
             let _ = self.commands.send(AirPlayCommand::Disconnect);
             let _ = self.window.send_event(WindowEvent::StreamStopped);
             self.tray.set_status(TrayStatus::Ready);
