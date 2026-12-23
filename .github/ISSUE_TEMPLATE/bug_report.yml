@@ -1,0 +1,70 @@
+name: Bug report
+description: Report a mirroring, windowing, installer, or updater issue in Rostfunk
+labels: ["bug"]
+body:
+  - type: input
+    id: rostfunk-version
+    attributes:
+      label: Rostfunk version
+      description: Enter the Rostfunk version or commit hash.
+      placeholder: v0.1.0 or commit hash
+    validations:
+      required: true
+
+  - type: dropdown
+    id: windows-version
+    attributes:
+      label: Windows version
+      description: Select the Windows version where the issue occurred.
+      options:
+        - Windows 11
+        - Windows 10
+    validations:
+      required: true
+
+  - type: dropdown
+    id: apple-device
+    attributes:
+      label: Sending Apple device
+      description: Select the device sending the AirPlay stream.
+      options:
+        - iPhone
+        - iPad
+        - Mac
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: apple-os-version
+    attributes:
+      label: iOS/iPadOS/macOS version (optional)
+      description: Enter the software version of the sending Apple device.
+      placeholder: e.g. iOS 18.1, macOS 15.1
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Describe the steps to reproduce and the observed versus expected behavior.
+      placeholder: |
+        Steps:
+        1. ...
+        2. ...
+
+        Observed behavior:
+        ...
+
+        Expected behavior:
+        ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console output or trace log (optional)
+      description: Paste relevant console output or an excerpt from `rostfunk-trace.log` captured with `ROSTFUNK_TRACE=1`. Do not paste `ROSTFUNK_GITHUB_TOKEN` or other secrets.
+      render: text
+    validations:
+      required: false

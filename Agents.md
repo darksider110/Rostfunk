@@ -1,0 +1,15 @@
+# Project: Rostfunk (Private AirPlay Receiver for Windows)
+- Language: 100% Rust (Edition 2024), target platform exclusively Windows 11/10 (x86_64).
+- Scope: AirPlay only (screen mirroring for iPhone & MacBook + optional audio). No DRM, no Cast/Miracast.
+- Architecture boundaries:
+  - `src/main.rs`: Starts the Tokio runtime in the background and the Windows event loop on the main thread.
+  - `src/airplay.rs`: Integrates `rust-airplay` and forwards events/frames through channels.
+  - `src/video.rs`: Hardware decoding (Media Foundation / D3D11) with minimal latency (no jitter buffer for mirroring).
+  - `src/window.rs`: Hidden window at startup; opens immediately on `StreamStarted` with focus (`HWND_TOPMOST` -> `HWND_NOTOPMOST` + `SetForegroundWindow`), hides on `StreamStopped`.
+  - `src/tray.rs`: System tray icon with menu (status, toggle autostart, disconnect, quit) and registry autostart under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- Build/runtime: `.cargo/config.toml` statically links the CRT via `-C target-feature=+crt-static` for `x86_64-pc-windows-msvc`. Do not remove or weaken this rule.
+- Working rules:
+  - Always modify only the requested file.
+  - Do not invent new crates, and change `Cargo.toml` only with explicit approval.
+  - Keep `unsafe` blocks minimal and confined exclusively to `src/video.rs` and `src/window.rs`.
+  - On any `cargo check` error or warning, stop immediately, do not continue editing, and report the compiler output verbatim in your response.

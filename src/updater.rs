@@ -1,0 +1,552 @@
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const RELEASES_URL: &str = "https://api.github.com/repos/darksider110/Rostfunk/releases/latest";
+
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub download_url: String,
+}
+
+fn github_token() -> Option<String> {
+    std::env::var("ROSTFUNK_GITHUB_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+fn curl_config(token: &str) -> String {
+    let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("header = \"Authorization: Bearer {escaped}\"\n")
+}
+
+fn run_curl(args: &[String], token: Option<&str>) -> Option<std::process::Output> {
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(args);
+    cmd.stdin(if token.is_some() { Stdio::piped() } else { Stdio::null() });
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd.spawn().ok()?;
+    if let Some(token) = token {
+        if let Some(mut stdin) = child.stdin.take() {
+            let config = curl_config(token);
+            if stdin.write_all(config.as_bytes()).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    child.wait_with_output().ok()
+}
+
+enum Json {
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+    Other,
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn as_arr(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(items) => Some(items),
+            _ => None,
+        }
+    }
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { bytes: input.as_bytes(), pos: 0 }
+    }
+
+    fn parse_document(&mut self) -> Option<Json> {
+        self.skip_ws();
+        let value = self.parse_value()?;
+        self.skip_ws();
+        if self.pos == self.bytes.len() { Some(value) } else { None }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self) -> Option<Json> {
+        self.skip_ws();
+        match *self.bytes.get(self.pos)? {
+            b'"' => self.parse_string().map(Json::Str),
+            b'[' => self.parse_array(),
+            b'{' => self.parse_object(),
+            b't' => {
+                self.expect_literal(b"true")?;
+                Some(Json::Other)
+            }
+            b'f' => {
+                self.expect_literal(b"false")?;
+                Some(Json::Other)
+            }
+            b'n' => {
+                self.expect_literal(b"null")?;
+                Some(Json::Other)
+            }
+            b'-' | b'0'..=b'9' => {
+                self.parse_number()?;
+                Some(Json::Other)
+            }
+            _ => None,
+        }
+    }
+
+    fn expect_literal(&mut self, literal: &[u8]) -> Option<()> {
+        if self.bytes.get(self.pos..self.pos + literal.len())? == literal {
+            self.pos += literal.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn parse_number(&mut self) -> Option<()> {
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return None;
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return None;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e') | Some(b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+') | Some(b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    fn parse_hex4(&mut self) -> Option<u32> {
+        let slice = self.bytes.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        let mut value = 0u32;
+        for &b in slice {
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return None,
+            };
+            value = value * 16 + u32::from(digit);
+        }
+        Some(value)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let b = *self.bytes.get(self.pos)?;
+            self.pos += 1;
+            match b {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let first = self.parse_hex4()?;
+                            let mut code = first;
+                            if (0xD800..=0xDBFF).contains(&first) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                self.pos += 2;
+                                let second = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&second) {
+                                    return None;
+                                }
+                                code = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
+                            } else if (0xDC00..=0xDFFF).contains(&first) {
+                                return None;
+                            }
+                            out.push(char::from_u32(code)?);
+                        }
+                        _ => return None,
+                    }
+                }
+                0x00..=0x1F => return None,
+                _ => {
+                    let start = self.pos - 1;
+                    while let Some(&next) = self.bytes.get(self.pos) {
+                        if next == b'"' || next == b'\\' || next < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    out.push_str(std::str::from_utf8(&self.bytes[start..self.pos]).ok()?);
+                }
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Option<Json> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Some(Json::Arr(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Some(Json::Arr(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Option<Json> {
+        self.pos += 1;
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Some(Json::Obj(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return None;
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            entries.push((key, value));
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Some(Json::Obj(entries));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn trim_version_prefix(tag: &str) -> &str {
+    tag.trim().trim_start_matches(['v', 'V'])
+}
+
+fn numeric_component(part: &str) -> Option<u64> {
+    let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() { None } else { digits.parse().ok() }
+}
+
+fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let cleaned = trim_version_prefix(version);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut parts = cleaned.split('.');
+    let major = numeric_component(parts.next()?)?;
+    let minor = match parts.next() {
+        Some(p) => numeric_component(p)?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(p) => numeric_component(p)?,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
+fn is_newer(candidate: &str, current: &str) -> bool {
+    match (parse_semver(candidate), parse_semver(current)) {
+        (Some(new), Some(old)) => new > old,
+        _ => false,
+    }
+}
+
+pub fn check_for_update() -> Result<Option<UpdateInfo>, String> {
+    let token = github_token();
+    let mut args = vec![
+        "-sS".to_string(),
+        "-L".to_string(),
+        "--connect-timeout".to_string(),
+        "5".to_string(),
+        "--max-time".to_string(),
+        "15".to_string(),
+        "-H".to_string(),
+        "User-Agent: Rostfunk".to_string(),
+        "-H".to_string(),
+        "Accept: application/vnd.github+json".to_string(),
+    ];
+    if token.is_some() {
+        args.push("-K".to_string());
+        args.push("-".to_string());
+    }
+    args.push("-w".to_string());
+    args.push("\n%{http_code}".to_string());
+    args.push(RELEASES_URL.to_string());
+
+    let output = match run_curl(&args, token.as_deref()) {
+        Some(output) => output,
+        None => return Ok(None),
+    };
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let Some((body, status)) = text.rsplit_once('\n') else {
+        return Ok(None);
+    };
+    if status.trim() != "200" {
+        return Ok(None);
+    }
+    let Some(root) = Parser::new(body).parse_document() else {
+        return Ok(None);
+    };
+    let Some(tag) = root.get("tag_name").and_then(Json::as_str) else {
+        return Ok(None);
+    };
+    let version = trim_version_prefix(tag).to_string();
+    if !is_newer(&version, env!("CARGO_PKG_VERSION")) {
+        return Ok(None);
+    }
+    let Some(assets) = root.get("assets").and_then(Json::as_arr) else {
+        return Ok(None);
+    };
+    let asset = assets.iter().find(|item| {
+        item.get("name")
+            .and_then(Json::as_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case("rostfunk.exe"))
+    });
+    let Some(asset) = asset else {
+        return Ok(None);
+    };
+    let download_url = if token.is_some() {
+        asset
+            .get("url")
+            .and_then(Json::as_str)
+            .or_else(|| asset.get("browser_download_url").and_then(Json::as_str))
+    } else {
+        asset
+            .get("browser_download_url")
+            .and_then(Json::as_str)
+            .or_else(|| asset.get("url").and_then(Json::as_str))
+    };
+    match download_url {
+        Some(url) if !url.is_empty() => Ok(Some(UpdateInfo { version, download_url: url.to_string() })),
+        _ => Ok(None),
+    }
+}
+
+fn sanitize_version(version: &str) -> String {
+    let cleaned: String = version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    if cleaned.is_empty() { "new".to_string() } else { cleaned }
+}
+
+fn updater_script() -> &'static str {
+    r#"param(
+    [int]$ProcessId,
+    [string]$NewExe,
+    [string]$TargetExe,
+    [string]$ScriptPath
+)
+$deadline = (Get-Date).AddSeconds(30)
+while ((Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) -and ((Get-Date) -lt $deadline)) {
+    Start-Sleep -Milliseconds 250
+}
+$replaced = $false
+for ($i = 0; $i -lt 120; $i++) {
+    try {
+        Copy-Item -LiteralPath $NewExe -Destination $TargetExe -Force -ErrorAction Stop
+        $replaced = $true
+        break
+    } catch {
+        Start-Sleep -Milliseconds 250
+    }
+}
+Remove-Item -LiteralPath $NewExe -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $ScriptPath -Force -ErrorAction SilentlyContinue
+if ($replaced -and (Test-Path -LiteralPath $TargetExe)) {
+    Start-Process -FilePath $TargetExe
+}
+"#
+}
+
+fn remove_quietly(path: &PathBuf) {
+    let _ = fs::remove_file(path);
+}
+
+pub fn download_and_schedule_replace(info: &UpdateInfo) -> Result<(), String> {
+    let temp_dir = std::env::temp_dir();
+    let safe_version = sanitize_version(&info.version);
+    let new_exe = temp_dir.join(format!("rostfunk-update-{safe_version}.exe"));
+    let script_path = temp_dir.join("rostfunk-apply-update.ps1");
+
+    let token = github_token();
+    let accept = if token.is_some() {
+        "Accept: application/octet-stream"
+    } else {
+        "Accept: application/vnd.github+json"
+    };
+    let mut args = vec![
+        "-sS".to_string(),
+        "-L".to_string(),
+        "--connect-timeout".to_string(),
+        "10".to_string(),
+        "--max-time".to_string(),
+        "180".to_string(),
+        "-H".to_string(),
+        "User-Agent: Rostfunk".to_string(),
+        "-H".to_string(),
+        accept.to_string(),
+    ];
+    if token.is_some() {
+        args.push("-K".to_string());
+        args.push("-".to_string());
+    }
+    args.push("-o".to_string());
+    args.push(new_exe.to_string_lossy().into_owned());
+    args.push(info.download_url.clone());
+
+    let output = run_curl(&args, token.as_deref())
+        .ok_or_else(|| "failed to launch curl.exe".to_string())?;
+    if !output.status.success() {
+        remove_quietly(&new_exe);
+        return Err("failed to download update".to_string());
+    }
+
+    let metadata = fs::metadata(&new_exe).map_err(|_| "downloaded update not found".to_string())?;
+    if metadata.len() < 2 {
+        remove_quietly(&new_exe);
+        return Err("downloaded update is empty".to_string());
+    }
+    let mut header = [0u8; 2];
+    File::open(&new_exe)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map_err(|_| {
+            remove_quietly(&new_exe);
+            "failed to read downloaded update".to_string()
+        })?;
+    if &header != b"MZ" {
+        remove_quietly(&new_exe);
+        return Err("downloaded update is not a valid executable".to_string());
+    }
+
+    fs::write(&script_path, updater_script()).map_err(|_| {
+        remove_quietly(&new_exe);
+        "failed to write updater script".to_string()
+    })?;
+
+    let current_exe = std::env::current_exe()
+        .map_err(|_| {
+            remove_quietly(&new_exe);
+            remove_quietly(&script_path);
+            "failed to resolve current executable".to_string()
+        })?;
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        &script_path.to_string_lossy(),
+        "-ProcessId",
+        &std::process::id().to_string(),
+        "-NewExe",
+        &new_exe.to_string_lossy(),
+        "-TargetExe",
+        &current_exe.to_string_lossy(),
+        "-ScriptPath",
+        &script_path.to_string_lossy(),
+    ]);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if cmd.spawn().is_err() {
+        remove_quietly(&new_exe);
+        remove_quietly(&script_path);
+        return Err("failed to launch updater script".to_string());
+    }
+    Ok(())
+}

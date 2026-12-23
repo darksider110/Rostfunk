@@ -1,0 +1,8 @@
+/target
+installer/Output
+*.log
+rostfunk-trace.log
+*.tmp
+*.temp
+*.swp
+*~

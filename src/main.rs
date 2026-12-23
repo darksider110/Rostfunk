@@ -1,0 +1,556 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod tray;
+mod updater;
+mod video;
+mod window;
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use rust_airplay::{
+    AudioConfig, AudioFrame, AudioStream, Config, RemoteControlCallback, RenderError, Renderer,
+    VideoConfig, VideoFrame, VideoStream, Volume,
+};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+use crate::tray::{Tray, TrayAction, TrayStatus};
+use crate::updater::UpdateInfo;
+use crate::video::VideoRenderer;
+use crate::window::{Window, WindowEvent};
+
+const RECEIVER_NAME: &str = "Rostfunk";
+const RECEIVER_SEED: [u8; 32] = [0x52; 32];
+
+enum AirPlayCommand {
+    Disconnect,
+    Quit,
+}
+
+enum SessionOutcome {
+    Restart,
+    Quit,
+}
+
+fn log(message: impl AsRef<str>) {
+    println!("[Rostfunk] {}", message.as_ref());
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let window = Window::create()?;
+    let tray = Tray::new(window.hwnd())?;
+
+    let (command_tx, command_rx) = mpsc::unbounded_channel::<AirPlayCommand>();
+    let available_update: Arc<Mutex<Option<UpdateInfo>>> = Arc::new(Mutex::new(None));
+
+    spawn_airplay_thread(window, tray.clone(), command_rx, command_tx.clone())?;
+    spawn_tray_action_thread(
+        window,
+        tray.clone(),
+        command_tx,
+        Arc::clone(&available_update),
+    );
+    spawn_startup_update_check(tray, available_update);
+
+    window.run_message_loop();
+
+    log("Fenster-Nachrichtenschleife beendet");
+    Ok(())
+}
+
+fn spawn_airplay_thread(
+    window: Window,
+    tray: Tray,
+    commands: UnboundedReceiver<AirPlayCommand>,
+    command_tx: UnboundedSender<AirPlayCommand>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let builder = thread::Builder::new().name("rostfunk-airplay".to_owned());
+    builder.spawn(move || {
+        let mut commands = commands;
+        let video = Arc::new(Mutex::new(None));
+        let last_content_size = Arc::new(Mutex::new(None));
+        let active_session = Arc::new(AtomicBool::new(false));
+
+        loop {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_name("rostfunk-runtime")
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("[Rostfunk] Tokio-Runtime konnte nicht gestartet werden: {error}");
+                    let _ = window.send_event(WindowEvent::Quit);
+                    break;
+                }
+            };
+
+            let outcome = runtime.block_on(run_airplay_session(
+                window,
+                tray.clone(),
+                &mut commands,
+                command_tx.clone(),
+                Arc::clone(&video),
+                Arc::clone(&last_content_size),
+                Arc::clone(&active_session),
+            ));
+
+            {
+                let mut renderer = video
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                *renderer = None;
+            }
+            runtime.shutdown_background();
+
+            match outcome {
+                Ok(SessionOutcome::Restart) => {
+                    eprintln!("[Rostfunk] Session-Runtime neu gestartet (Disconnect)");
+                    tray.set_status(TrayStatus::Ready);
+                    let _ = window.send_event(WindowEvent::StreamStopped);
+                }
+                Ok(SessionOutcome::Quit) => break,
+                Err(error) => {
+                    eprintln!("[Rostfunk] AirPlay-Dienst beendet: {error}");
+                    let _ = window.send_event(WindowEvent::Quit);
+                    break;
+                }
+            }
+        }
+    })?;
+    Ok(())
+}
+
+fn run_update_check(tray: &Tray, available_update: &Arc<Mutex<Option<UpdateInfo>>>) {
+    if let Ok(Some(info)) = updater::check_for_update() {
+        tray.set_update_version(Some(info.version.clone()));
+        let mut guard = available_update
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(info);
+    }
+}
+
+fn spawn_startup_update_check(tray: Tray, available_update: Arc<Mutex<Option<UpdateInfo>>>) {
+    let _ = thread::Builder::new()
+        .name("rostfunk-update-startup".to_owned())
+        .spawn(move || {
+            thread::sleep(Duration::from_secs(2));
+            run_update_check(&tray, &available_update);
+        });
+}
+
+fn spawn_tray_action_thread(
+    window: Window,
+    tray: Tray,
+    commands: UnboundedSender<AirPlayCommand>,
+    available_update: Arc<Mutex<Option<UpdateInfo>>>,
+) {
+    let actions = tray.actions();
+    let _ = thread::Builder::new()
+        .name("rostfunk-tray".to_owned())
+        .spawn(move || {
+            while let Ok(action) = actions.recv() {
+                match action {
+                    TrayAction::ToggleAutostart => {
+                        if let Err(error) = tray.toggle_autostart() {
+                            eprintln!("[Rostfunk] Autostart konnte nicht umgeschaltet werden: {error}");
+                        }
+                    }
+                    TrayAction::Disconnect => {
+                        let _ = commands.send(AirPlayCommand::Disconnect);
+                        let _ = window.send_event(WindowEvent::StreamStopped);
+                        tray.set_status(TrayStatus::Ready);
+                    }
+                    TrayAction::CheckUpdate => {
+                        let tray = tray.clone();
+                        let available_update = Arc::clone(&available_update);
+                        let _ = thread::Builder::new()
+                            .name("rostfunk-update-check".to_owned())
+                            .spawn(move || {
+                                run_update_check(&tray, &available_update);
+                            });
+                    }
+                    TrayAction::InstallUpdate => {
+                        let info = available_update
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(info) = info {
+                            let window = window.clone();
+                            let commands = commands.clone();
+                            let _ = thread::Builder::new()
+                                .name("rostfunk-update-install".to_owned())
+                                .spawn(move || {
+                                    match updater::download_and_schedule_replace(&info) {
+                                        Ok(()) => {
+                                            let _ = commands.send(AirPlayCommand::Quit);
+                                            let _ = window.send_event(WindowEvent::Quit);
+                                        }
+                                        Err(error) => {
+                                            eprintln!("[Rostfunk] Update konnte nicht installiert werden: {error}");
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                    TrayAction::Quit => {
+                        let _ = commands.send(AirPlayCommand::Quit);
+                        let _ = window.send_event(WindowEvent::Quit);
+                        break;
+                    }
+                }
+            }
+        });
+}
+
+async fn run_airplay_session(
+    window: Window,
+    tray: Tray,
+    commands: &mut UnboundedReceiver<AirPlayCommand>,
+    command_tx: UnboundedSender<AirPlayCommand>,
+    video: Arc<Mutex<Option<VideoRenderer>>>,
+    last_content_size: Arc<Mutex<Option<(u32, u32)>>>,
+    active_session: Arc<AtomicBool>,
+) -> Result<SessionOutcome, Box<dyn std::error::Error + Send + Sync>> {
+    let renderer: Arc<dyn Renderer> = Arc::new(AirPlayRenderer {
+        window,
+        tray: tray.clone(),
+        video: Arc::clone(&video),
+        last_content_size,
+        active_session: Arc::clone(&active_session),
+        commands: command_tx,
+    });
+
+    let mut config = Config::new(RECEIVER_NAME, RECEIVER_SEED, renderer);
+    let on_remote_control: RemoteControlCallback = Arc::new(|dacp_id, active_remote| {
+        log(format!(
+            "Eingehende Verbindung (DACP-ID: {dacp_id}, Active-Remote: {active_remote})"
+        ));
+    });
+    config.on_remote_control = Some(on_remote_control);
+    config.trace_log = if std::env::var("ROSTFUNK_TRACE").as_deref() == Ok("1") {
+        Some(std::path::PathBuf::from("rostfunk-trace.log"))
+    } else {
+        None
+    };
+
+    let service = rust_airplay::run(config);
+    tokio::pin!(service);
+    let mut ticker = tokio::time::interval(Duration::from_millis(16));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_window_size = (0u32, 0u32);
+
+    loop {
+        tokio::select! {
+            result = &mut service => {
+                if let Err(error) = result {
+                    eprintln!("[Rostfunk] rust-airplay::run Fehler: {error}");
+                    return Err(error.into());
+                }
+                return Ok(SessionOutcome::Quit);
+            }
+            command = commands.recv() => {
+                match command {
+                    Some(AirPlayCommand::Disconnect) => return Ok(SessionOutcome::Restart),
+                    Some(AirPlayCommand::Quit) | None => return Ok(SessionOutcome::Quit),
+                }
+            }
+            _ = ticker.tick() => {
+                let current_size = window.client_size();
+                if current_size.0 != 0
+                    && current_size.1 != 0
+                    && current_size != last_window_size
+                {
+                    let mut guard = video
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(renderer) = guard.as_mut() {
+                        match renderer.resize(current_size.0, current_size.1) {
+                            Ok(()) => last_window_size = current_size,
+                            Err(error) => eprintln!(
+                                "[Rostfunk] resize({}x{}) fehlgeschlagen: {error}",
+                                current_size.0, current_size.1
+                            ),
+                        }
+                    }
+                }
+
+                if active_session.load(Ordering::SeqCst) && window.take_close_requested() {
+                    let _ = window.send_event(WindowEvent::StreamStopped);
+                    tray.set_status(TrayStatus::Ready);
+                    return Ok(SessionOutcome::Restart);
+                }
+            }
+        }
+    }
+}
+
+struct AirPlayRenderer {
+    window: Window,
+    tray: Tray,
+    video: Arc<Mutex<Option<VideoRenderer>>>,
+    last_content_size: Arc<Mutex<Option<(u32, u32)>>>,
+    active_session: Arc<AtomicBool>,
+    commands: UnboundedSender<AirPlayCommand>,
+}
+
+impl fmt::Debug for AirPlayRenderer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AirPlayRenderer")
+            .field("window", &self.window)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Renderer for AirPlayRenderer {
+    fn open_audio(&self, config: AudioConfig) -> Result<Box<dyn AudioStream>, RenderError> {
+        eprintln!(
+            "[Rostfunk] open_audio: codec={} sample_rate={} channels={} samples_per_frame={}",
+            config.codec.name(),
+            config.sample_rate,
+            config.channels,
+            config.samples_per_frame
+        );
+        Ok(Box::new(SilentAudioStream))
+    }
+
+    fn open_video(&self, config: VideoConfig) -> Result<Box<dyn VideoStream>, RenderError> {
+        eprintln!(
+            "[Rostfunk] open_video: codec={} width={:?} height={:?}",
+            config.codec.name(),
+            config.width,
+            config.height
+        );
+
+        let _ = self.window.send_event(WindowEvent::StreamStarted);
+        eprintln!("[Rostfunk] WindowEvent::StreamStarted gesendet");
+        self.active_session.store(true, Ordering::SeqCst);
+        self.tray.set_status(TrayStatus::Connected);
+
+        let mut video = self
+            .video
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if video.is_none() {
+            match VideoRenderer::new(self.window.hwnd()) {
+                Ok(renderer) => {
+                    eprintln!("[Rostfunk] VideoRenderer::new: Ok");
+                    *video = Some(renderer);
+                }
+                Err(error) => {
+                    eprintln!("[Rostfunk] VideoRenderer::new: Fehler: {error}");
+                    return Err(RenderError::Unavailable(error.to_string()));
+                }
+            }
+        }
+
+        let mut active_content = None;
+        if let Some(renderer) = video.as_mut() {
+            if let (Some(width), Some(height)) = (config.width, config.height) {
+                if width > 0 && height > 0 {
+                    renderer.set_content_size(width, height);
+                    eprintln!(
+                        "[Rostfunk] open_video: content_size={}x{}",
+                        width, height
+                    );
+                }
+            }
+            active_content = Some(renderer.content_size());
+        }
+        drop(video);
+
+        if let Some((width, height)) = active_content {
+            fit_if_changed(&self.window, &self.last_content_size, width, height);
+        }
+
+        Ok(Box::new(VideoStreamBridge {
+            window: self.window,
+            tray: self.tray.clone(),
+            video: Arc::clone(&self.video),
+            last_content_size: Arc::clone(&self.last_content_size),
+            active_session: Arc::clone(&self.active_session),
+            commands: self.commands.clone(),
+            closed: AtomicBool::new(false),
+            frames: AtomicU64::new(0),
+        }))
+    }
+
+    fn set_volume(&self, _volume: Volume) -> Result<(), RenderError> {
+        Ok(())
+    }
+}
+
+struct SilentAudioStream;
+
+impl fmt::Debug for SilentAudioStream {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SilentAudioStream")
+    }
+}
+
+impl AudioStream for SilentAudioStream {
+    fn push(&self, _frame: AudioFrame) -> Result<(), RenderError> {
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), RenderError> {
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), RenderError> {
+        Ok(())
+    }
+}
+
+struct VideoStreamBridge {
+    window: Window,
+    tray: Tray,
+    video: Arc<Mutex<Option<VideoRenderer>>>,
+    last_content_size: Arc<Mutex<Option<(u32, u32)>>>,
+    active_session: Arc<AtomicBool>,
+    commands: UnboundedSender<AirPlayCommand>,
+    closed: AtomicBool,
+    frames: AtomicU64,
+}
+
+impl fmt::Debug for VideoStreamBridge {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VideoStreamBridge")
+            .field("window", &self.window)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VideoStreamBridge {
+    fn finish(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        eprintln!(
+            "[Rostfunk] Video-Stream beendet ({} Frames)",
+            self.frames.load(Ordering::SeqCst)
+        );
+        self.active_session.store(false, Ordering::SeqCst);
+        let _ = self.window.send_event(WindowEvent::StreamStopped);
+        self.tray.set_status(TrayStatus::Ready);
+    }
+}
+
+impl VideoStream for VideoStreamBridge {
+    fn push(&self, frame: VideoFrame) -> Result<(), RenderError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        if self.window.take_close_requested() {
+            let _ = self.commands.send(AirPlayCommand::Disconnect);
+            let _ = self.window.send_event(WindowEvent::StreamStopped);
+            self.tray.set_status(TrayStatus::Ready);
+            return Ok(());
+        }
+
+        let count = self.frames.fetch_add(1, Ordering::SeqCst) + 1;
+        let pts_hns = ntp_to_hns(frame.timestamp);
+
+        if count == 1 {
+            eprintln!(
+                "[Rostfunk] erster Video-Frame: {} Bytes, pts={} (hns)",
+                frame.data.len(),
+                pts_hns
+            );
+        } else if count % 60 == 0 {
+            eprintln!(
+                "[Rostfunk] Video-Frame {}: {} Bytes, pts={} (hns)",
+                count,
+                frame.data.len(),
+                pts_hns
+            );
+        }
+
+        let mut video = self
+            .video
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(renderer) = video.as_mut() else {
+            eprintln!("[Rostfunk] push_annex_b: kein VideoRenderer initialisiert");
+            return Err(RenderError::Unavailable(
+                "kein VideoRenderer initialisiert".to_owned(),
+            ));
+        };
+
+        let (width, height) = self.window.client_size();
+        if width != 0 && height != 0 {
+            if let Err(error) = renderer.resize(width, height) {
+                eprintln!("[Rostfunk] resize({width}x{height}) fehlgeschlagen: {error}");
+                return Err(RenderError::Failed(error.to_string()));
+            }
+        }
+
+        if let Err(error) = renderer.push_annex_b(&frame.data, pts_hns) {
+            eprintln!(
+                "[Rostfunk] push_annex_b Fehler (Frame {count}, {} Bytes, pts={pts_hns}): {error}",
+                frame.data.len()
+            );
+            return Err(RenderError::Failed(error.to_string()));
+        }
+        let content_size = renderer.content_size();
+        drop(video);
+        fit_if_changed(
+            &self.window,
+            &self.last_content_size,
+            content_size.0,
+            content_size.1,
+        );
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), RenderError> {
+        Ok(())
+    }
+
+    fn close(&self) -> Result<(), RenderError> {
+        eprintln!("[Rostfunk] Video-Stream close() aufgerufen");
+        self.finish();
+        Ok(())
+    }
+}
+
+impl Drop for VideoStreamBridge {
+    fn drop(&mut self) {
+        eprintln!("[Rostfunk] Video-Stream Drop");
+        self.finish();
+    }
+}
+
+fn fit_if_changed(
+    window: &Window,
+    last_content_size: &Mutex<Option<(u32, u32)>>,
+    width: u32,
+    height: u32,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let mut last = last_content_size
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *last == Some((width, height)) {
+        return;
+    }
+    *last = Some((width, height));
+    drop(last);
+    window.fit_to_aspect(width, height);
+}
+
+fn ntp_to_hns(timestamp: u64) -> i64 {
+    let seconds = timestamp >> 32;
+    let fraction = timestamp & 0xFFFF_FFFF;
+    (seconds as i64) * 10_000_000 + ((fraction as i64 * 10_000_000) >> 32)
+}

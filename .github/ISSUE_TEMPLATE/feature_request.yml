@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest an improvement for Rostfunk
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / use case
+      description: Describe the problem or use case that motivates this feature request.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed-behavior
+    attributes:
+      label: Proposed behavior
+      description: Describe the improvement or behavior you would like to see.
+    validations:
+      required: true
