@@ -13,7 +13,7 @@ Rostfunk receives AirPlay screen mirroring from iPhone and MacBook and renders i
 ## Limitations
 
 - No FairPlay DRM support.
-- Audio-only playback is not yet implemented (audio support is planned).
+- Mirroring audio via AAC-ELD is supported during screen mirroring; audio-only AirPlay / ALAC is not yet implemented.
 
 ## Build
 
@@ -80,5 +80,5 @@ Rostfunk is an unofficial, AirPlay-compatible receiver. It is not affiliated wit
 
 ## License
 
-Rostfunk is licensed under the GNU General Public License v3.0 only (GPL-3.0-only) — see `LICENSE`. It uses `rust-airplay`, which is licensed under GPL-3.0-or-later (used under GPL-3.0-only in Rostfunk).
+Rostfunk is licensed under the GNU General Public License v3.0 only (GPL-3.0-only) — see `LICENSE`. It uses `rust-airplay`, which is licensed under GPL-3.0-or-later (used under GPL-3.0-only in Rostfunk), and `rusty_aac`, which is licensed under Apache-2.0.
 The app icon (`assets/AppIcon.svg` / `assets/rostfunk.ico`) was initially generated with AI and vectorized manually.

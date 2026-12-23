@@ -1,6 +1,6 @@
 [Setup]
 AppName=Rostfunk
-AppVersion=0.1.1
+AppVersion=0.2.0
 AppPublisher=darksider110
 AppPublisherURL=https://github.com/darksider110/Rostfunk
 SetupIconFile=..\assets\rostfunk.ico
@@ -38,7 +38,7 @@ Filename: "{app}\rostfunk.exe"; Description: "Launch Rostfunk"; Flags: nowait po
 
 [Messages]
 WelcomeLabel1=Rostfunk Setup
-WelcomeLabel2=Welcome to the Rostfunk installer (v0.1.1).%n%nLightweight AirPlay-compatible screen mirroring receiver for Windows using Direct3D 11 and Media Foundation.
+WelcomeLabel2=Welcome to the Rostfunk installer (v0.2.0).%n%nLightweight AirPlay-compatible screen mirroring receiver for Windows using Direct3D 11 and Media Foundation.
 WizardSelectDir=Install Location
 SelectDirDesc=Choose where Rostfunk should be installed.
 
