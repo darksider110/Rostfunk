@@ -1,6 +1,6 @@
 ﻿[Setup]
 AppName=Rostfunk
-AppVersion=0.2.0
+AppVersion=0.2.1
 AppPublisher=darksider110
 AppPublisherURL=https://github.com/darksider110/Rostfunk
 SetupIconFile=..\assets\rostfunk.ico
@@ -50,8 +50,8 @@ Filename: "{app}\rostfunk.exe"; Description: "Launch Rostfunk"; Flags: nowait po
 [Messages]
 english.WelcomeLabel1=Rostfunk Setup
 german.WelcomeLabel1=Rostfunk Setup
-english.WelcomeLabel2=Welcome to the Rostfunk installer (v0.2.0).%n%nLightweight AirPlay-compatible screen mirroring receiver for Windows using Direct3D 11 and Media Foundation.
-german.WelcomeLabel2=Willkommen beim Rostfunk-Installer (v0.2.0).%n%nLeichtgewichtiger AirPlay-kompatibler Bildschirmspiegelungs-Empfänger für Windows mit Direct3D 11 und Media Foundation.
+english.WelcomeLabel2=Welcome to the Rostfunk installer (v0.2.1).%n%nLightweight AirPlay-compatible screen mirroring receiver for Windows using Direct3D 11 and Media Foundation.
+german.WelcomeLabel2=Willkommen beim Rostfunk-Installer (v0.2.1).%n%nLeichtgewichtiger AirPlay-kompatibler Bildschirmspiegelungs-Empfänger für Windows mit Direct3D 11 und Media Foundation.
 english.WizardSelectDir=Install Location
 german.WizardSelectDir=Installationsort
 english.SelectDirDesc=Choose where Rostfunk should be installed.
