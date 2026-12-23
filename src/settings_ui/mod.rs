@@ -14,28 +14,33 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, BS_OWNERDRAW, CB_ADDSTRING,
     CB_GETCURSEL, CB_SETCURSEL, CB_SETITEMHEIGHT, CBS_DROPDOWNLIST, CBS_HASSTRINGS,
     CBS_OWNERDRAWFIXED, ES_AUTOHSCROLL, GWLP_USERDATA, GWLP_WNDPROC, HMENU, IDCANCEL,
-    IDI_APPLICATION, IDOK, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_APP, WM_COMMAND, WM_CLOSE,
+    IDI_APPLICATION, IDOK, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
     WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEMOVE, WM_NCPAINT, WM_PAINT, WM_SETFONT,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
-    WS_EX_CONTROLPARENT, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_MOUSEMOVE, WM_NCPAINT, WM_PAINT,
+    WM_SETFONT, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_CONTROLPARENT,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WINDOW_EX_STYLE,
+    WINDOW_STYLE,
 };
 
 use crate::config::Settings;
 use crate::updater::{self, UpdateInfo};
 
+mod controls;
+mod theme;
+
+use self::theme::*;
+
 const SETTINGS_CLASS_NAME: &str = "RostfunkSettingsWindowClass";
 const SETTINGS_WINDOW_TITLE: &str = "Einstellungen";
 
-const ID_DEVICE_EDIT: i32 = 101;
-const ID_FOCUS_CHECK: i32 = 102;
-const ID_MAXIMIZED_CHECK: i32 = 103;
-const ID_AUTO_CHECK: i32 = 104;
-const ID_CHANNEL_COMBO: i32 = 105;
-const ID_OPEN_CONFIG_BUTTON: i32 = 106;
-const ID_AUTOSTART_CHECK: i32 = 107;
-const ID_UPDATE_BUTTON: i32 = 108;
+pub(crate) const ID_DEVICE_EDIT: i32 = 101;
+pub(crate) const ID_FOCUS_CHECK: i32 = 102;
+pub(crate) const ID_MAXIMIZED_CHECK: i32 = 103;
+pub(crate) const ID_AUTO_CHECK: i32 = 104;
+pub(crate) const ID_CHANNEL_COMBO: i32 = 105;
+pub(crate) const ID_OPEN_CONFIG_BUTTON: i32 = 106;
+pub(crate) const ID_AUTOSTART_CHECK: i32 = 107;
+pub(crate) const ID_UPDATE_BUTTON: i32 = 108;
 
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 50;
 const WM_APP_QUIT: u32 = WM_APP + 3;
@@ -48,42 +53,6 @@ const SS_CENTERIMAGE: u32 = 0x0200;
 const SS_ENDELLIPSIS: u32 = 0x4000;
 
 const TME_LEAVE: u32 = 0x0002;
-
-// COLORREF values are 0x00BBGGRR.
-const COLOR_WINDOW_BG: u32 = 0x001D_1916; // #16191D
-const COLOR_CARD: u32 = 0x0026_201C; // #1C2026
-const COLOR_CARD_BORDER: u32 = 0x003A_312B; // #2B313A
-const COLOR_INPUT: u32 = 0x0030_2823; // #232830
-const COLOR_INPUT_PRESSED: u32 = 0x0036_2E29; // #292E35
-const COLOR_INPUT_HOVER: u32 = 0x003B_312B; // #2B313B
-const COLOR_COMBO_BORDER: u32 = 0x0046_3B34; // #343B46
-const COLOR_DIVIDER: u32 = 0x0034_2C26; // #262C34
-const COLOR_TEXT_MUTED: u32 = 0x009E_948B; // #8B949E
-const COLOR_TEXT_SECONDARY: u32 = 0x00AF_A39A; // #9AA3AF
-const COLOR_TEXT_PRIMARY: u32 = 0x00EF_ECEA; // #EAECEF
-const COLOR_ACCENT: u32 = 0x0039_5DD9; // #D95D39
-const COLOR_ACCENT_HOVER: u32 = 0x0047_6BE4; // #E46B47
-const COLOR_ACCENT_PRESSED: u32 = 0x002E_4EBF; // #BF4E2E
-const COLOR_CHECK_BORDER: u32 = 0x0060_524A; // #4A5260
-const COLOR_HIGHLIGHT: u32 = 0x003F_352E; // #2E353F
-const COLOR_STATUS_OK: u32 = 0x00B7_E76E; // #6EE7B7
-const COLOR_STATUS_UPDATE: u32 = 0x0074_BAFD; // #FDBA74
-const COLOR_STATUS_ERROR: u32 = 0x00A5_A5FC; // #FCA5A5
-const COLOR_WHITE: u32 = 0x00FF_FFFF;
-
-const COLOR_BTNFACE: i32 = 15;
-
-const ODS_SELECTED: u32 = 0x0001;
-
-const DT_LEFT: u32 = 0x0000;
-const DT_CENTER: u32 = 0x0001;
-const DT_RIGHT: u32 = 0x0002;
-const DT_VCENTER: u32 = 0x0004;
-const DT_SINGLELINE: u32 = 0x0020;
-const DT_NOPREFIX: u32 = 0x0800;
-const DT_END_ELLIPSIS: u32 = 0x8000;
-
-const TRANSPARENT: i32 = 1;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -107,52 +76,6 @@ unsafe extern "system" {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT;
-}
-
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn CreateFontW(
-        c_height: i32,
-        c_width: i32,
-        c_escapement: i32,
-        c_orientation: i32,
-        c_weight: i32,
-        b_italic: u32,
-        b_underline: u32,
-        b_strike_out: u32,
-        i_char_set: u32,
-        i_out_precision: u32,
-        i_clip_precision: u32,
-        i_quality: u32,
-        i_pitch_and_family: u32,
-        psz_face_name: *const u16,
-    ) -> *mut c_void;
-    fn CreateSolidBrush(color: u32) -> *mut c_void;
-    fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
-    fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
-    fn DeleteObject(ho: *mut c_void) -> i32;
-    fn FillRect(hdc: *mut c_void, rect: *const RECT, brush: *mut c_void) -> i32;
-    fn RoundRect(
-        hdc: *mut c_void,
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-        width: i32,
-        height: i32,
-    ) -> i32;
-    fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
-    fn SetBkColor(hdc: *mut c_void, color: u32) -> u32;
-    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
-    fn DrawTextW(
-        hdc: *mut c_void,
-        text: *const u16,
-        count: i32,
-        rect: *mut RECT,
-        format: u32,
-    ) -> i32;
-    fn MoveToEx(hdc: *mut c_void, x: i32, y: i32, old: *mut c_void) -> i32;
-    fn LineTo(hdc: *mut c_void, x: i32, y: i32) -> i32;
 }
 
 #[link(name = "dwmapi")]
@@ -197,30 +120,9 @@ struct TrackMouseEventStruct {
     dw_hover_time: u32,
 }
 
-#[repr(C)]
-struct DrawItemStruct {
-    ctl_type: u32,
-    ctl_id: u32,
-    item_id: u32,
-    item_action: u32,
-    item_state: u32,
-    hwnd_item: HWND,
-    hdc: *mut c_void,
-    rc_item: RECT,
-    item_data: usize,
-}
-
 enum UpdateThreadResult {
     Check(Result<Option<UpdateInfo>, String>),
     Install(Result<(), String>),
-}
-
-#[derive(Clone, Copy)]
-enum ButtonKind {
-    Primary,
-    Accent,
-    Secondary,
-    Subtle,
 }
 
 struct DialogContext {
@@ -302,62 +204,7 @@ pub fn show_settings_dialog(owner: HWND, current: &Settings) -> Option<Settings>
     let dpi = if raw_dpi == 0 { 96 } else { raw_dpi };
     let s = |value: i32| scale(dpi, value);
 
-    let face_ui = wide("Segoe UI");
-    let face_symbol = wide("Segoe UI Symbol");
-    let font = unsafe {
-        CreateFontW(
-            -s(15),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            face_ui.as_ptr(),
-        )
-    };
-    let header_font = unsafe {
-        CreateFontW(
-            -s(11),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            face_ui.as_ptr(),
-        )
-    };
-    let check_font = unsafe {
-        CreateFontW(
-            -s(13),
-            0,
-            0,
-            0,
-            700,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            face_symbol.as_ptr(),
-        )
-    };
+    let (font, header_font, check_font) = create_dialog_fonts(dpi);
 
     let dlg_width = s(496);
     let dlg_height = s(517);
@@ -773,7 +620,7 @@ fn create_control(
     }
 }
 
-fn read_text(hwnd: HWND) -> String {
+pub(crate) fn read_text(hwnd: HWND) -> String {
     let length = unsafe { GetWindowTextLengthW(hwnd) };
     if length <= 0 {
         return String::new();
@@ -965,7 +812,7 @@ unsafe extern "system" fn combo_subclass_proc(
             let mut paint: PaintStruct = unsafe { std::mem::zeroed() };
             let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
             if !hdc.is_null() {
-                draw_combo_closed(ctx, hwnd, hdc);
+                controls::draw_combo_closed(ctx, hwnd, hdc);
                 unsafe {
                     EndPaint(hwnd, &paint);
                 }
@@ -974,280 +821,6 @@ unsafe extern "system" fn combo_subclass_proc(
         }
         _ => unsafe { CallWindowProcW(ctx.combo_old_proc, hwnd, message, wparam, lparam) },
     }
-}
-
-fn draw_combo_closed(ctx: &DialogContext, combo: HWND, hdc: *mut c_void) {
-    let mut rect = RECT::default();
-    if unsafe {
-        windows::Win32::UI::WindowsAndMessaging::GetClientRect(combo, &mut rect)
-    }
-    .is_err()
-    {
-        return;
-    }
-    unsafe {
-        FillRect(hdc, &rect, ctx.card_brush);
-    }
-    fill_round_rect(
-        hdc,
-        &rect,
-        ctx.s(6),
-        COLOR_INPUT,
-        COLOR_COMBO_BORDER,
-    );
-    let selection = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None) }.0;
-    let label = if selection == 1 { "prerelease" } else { "stable" };
-    let mut text_rect = RECT {
-        left: rect.left + ctx.s(12),
-        top: rect.top,
-        right: rect.right - ctx.s(32),
-        bottom: rect.bottom,
-    };
-    draw_text_font(
-        hdc,
-        label,
-        &mut text_rect,
-        COLOR_TEXT_PRIMARY,
-        ctx.font,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
-
-    let cx = rect.right - ctx.s(19);
-    let cy = (rect.top + rect.bottom) / 2;
-    let half_w = ctx.s(4);
-    let half_h = ctx.s(2);
-    unsafe {
-        let pen = CreatePen(0, ctx.s(2).max(1), COLOR_TEXT_SECONDARY);
-        let old_pen = SelectObject(hdc, pen);
-        MoveToEx(hdc, cx - half_w, cy - half_h, ptr::null_mut());
-        LineTo(hdc, cx, cy + half_h);
-        LineTo(hdc, cx + half_w, cy - half_h);
-        SelectObject(hdc, old_pen);
-        DeleteObject(pen);
-    }
-}
-
-fn fill_round_rect(
-    hdc: *mut c_void,
-    rect: &RECT,
-    radius: i32,
-    fill: u32,
-    border: u32,
-) {
-    unsafe {
-        let brush = CreateSolidBrush(fill);
-        let pen = CreatePen(0, 1, border);
-        let old_brush = SelectObject(hdc, brush);
-        let old_pen = SelectObject(hdc, pen);
-        RoundRect(
-            hdc,
-            rect.left,
-            rect.top,
-            rect.right,
-            rect.bottom,
-            radius * 2,
-            radius * 2,
-        );
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        DeleteObject(pen);
-        DeleteObject(brush);
-    }
-}
-
-fn draw_text_font(
-    hdc: *mut c_void,
-    text: &str,
-    rect: &mut RECT,
-    color: u32,
-    font: *mut c_void,
-    format: u32,
-) {
-    let wide = wide(text);
-    unsafe {
-        let old_font = SelectObject(hdc, font);
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, color);
-        DrawTextW(hdc, wide.as_ptr(), -1, rect, format);
-        SelectObject(hdc, old_font);
-    }
-}
-
-fn draw_checkbox(ctx: &DialogContext, dis: &DrawItemStruct, checked: bool) {
-    let hdc = dis.hdc;
-    let rect = dis.rc_item;
-    unsafe {
-        FillRect(hdc, &rect, ctx.card_brush);
-    }
-
-    let box_size = ctx.s(16);
-    let box_left = rect.left;
-    let box_top = rect.top + ((rect.bottom - rect.top) - box_size) / 2;
-    let box_right = box_left + box_size;
-    let box_bottom = box_top + box_size;
-    let (fill_color, border_color) = if checked {
-        (COLOR_ACCENT, COLOR_ACCENT)
-    } else {
-        (COLOR_INPUT, COLOR_CHECK_BORDER)
-    };
-    fill_round_rect(
-        hdc,
-        &RECT {
-            left: box_left,
-            top: box_top,
-            right: box_right,
-            bottom: box_bottom,
-        },
-        ctx.s(4),
-        fill_color,
-        border_color,
-    );
-
-    if checked {
-        let mut glyph_rect = RECT {
-            left: box_left,
-            top: box_top,
-            right: box_right,
-            bottom: box_bottom,
-        };
-        draw_text_font(
-            hdc,
-            "✓",
-            &mut glyph_rect,
-            COLOR_WHITE,
-            ctx.check_font,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-    }
-
-    let label = read_text(dis.hwnd_item);
-    let mut text_rect = RECT {
-        left: box_right + ctx.s(10),
-        top: rect.top,
-        right: rect.right,
-        bottom: rect.bottom,
-    };
-    draw_text_font(
-        hdc,
-        &label,
-        &mut text_rect,
-        COLOR_TEXT_PRIMARY,
-        ctx.font,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
-}
-
-fn draw_button(
-    ctx: &DialogContext,
-    dis: &DrawItemStruct,
-    kind: ButtonKind,
-    hovered: bool,
-    background: *mut c_void,
-) {
-    let hdc = dis.hdc;
-    let mut rect = dis.rc_item;
-    let pressed = (dis.item_state & ODS_SELECTED) != 0;
-    unsafe {
-        FillRect(hdc, &rect, background);
-    }
-
-    let (fill_color, border_color, text_color) = match kind {
-        ButtonKind::Primary => {
-            let fill = if pressed {
-                COLOR_ACCENT_PRESSED
-            } else if hovered {
-                COLOR_ACCENT_HOVER
-            } else {
-                COLOR_ACCENT
-            };
-            (fill, fill, COLOR_WHITE)
-        }
-        ButtonKind::Accent => {
-            let fill = if pressed {
-                COLOR_ACCENT_PRESSED
-            } else if hovered {
-                COLOR_ACCENT_HOVER
-            } else {
-                COLOR_ACCENT
-            };
-            (fill, fill, COLOR_WHITE)
-        }
-        ButtonKind::Secondary => {
-            let fill = if pressed {
-                COLOR_INPUT_PRESSED
-            } else if hovered {
-                COLOR_INPUT_HOVER
-            } else {
-                COLOR_INPUT
-            };
-            (fill, COLOR_COMBO_BORDER, COLOR_TEXT_PRIMARY)
-        }
-        ButtonKind::Subtle => {
-            let fill = if pressed {
-                COLOR_INPUT_PRESSED
-            } else if hovered {
-                COLOR_INPUT_HOVER
-            } else {
-                COLOR_INPUT
-            };
-            let text = if hovered {
-                COLOR_TEXT_PRIMARY
-            } else {
-                COLOR_TEXT_SECONDARY
-            };
-            (fill, COLOR_COMBO_BORDER, text)
-        }
-    };
-
-    fill_round_rect(hdc, &rect, ctx.s(6), fill_color, border_color);
-    let label = read_text(dis.hwnd_item);
-    draw_text_font(
-        hdc,
-        &label,
-        &mut rect,
-        text_color,
-        ctx.font,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
-}
-
-fn draw_combo_item(ctx: &DialogContext, dis: &DrawItemStruct) {
-    let hdc = dis.hdc;
-    let rect = dis.rc_item;
-    let selected = (dis.item_state & ODS_SELECTED) != 0;
-    unsafe {
-        let brush = CreateSolidBrush(if selected {
-            COLOR_HIGHLIGHT
-        } else {
-            COLOR_INPUT
-        });
-        FillRect(hdc, &rect, brush);
-        DeleteObject(brush);
-    }
-    let label = if dis.item_id == 1 {
-        "prerelease"
-    } else if dis.item_id == 0 {
-        "stable"
-    } else if dis.item_id == u32::MAX {
-        let selection = unsafe { SendMessageW(ctx.combo, CB_GETCURSEL, None, None) }.0;
-        if selection == 1 { "prerelease" } else { "stable" }
-    } else {
-        "stable"
-    };
-    let mut text_rect = RECT {
-        left: rect.left + ctx.s(12),
-        top: rect.top,
-        right: rect.right - ctx.s(8),
-        bottom: rect.bottom,
-    };
-    draw_text_font(
-        hdc,
-        label,
-        &mut text_rect,
-        COLOR_TEXT_PRIMARY,
-        ctx.font,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
 }
 
 unsafe extern "system" fn settings_window_proc(
@@ -1263,139 +836,7 @@ unsafe extern "system" fn settings_window_proc(
                 let mut paint: PaintStruct = unsafe { std::mem::zeroed() };
                 let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
                 if !hdc.is_null() {
-                    let mut client = RECT::default();
-                    if unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client)
-                    }
-                    .is_ok()
-                    {
-                        unsafe {
-                            FillRect(hdc, &client, ctx.bg_brush);
-                        }
-                        let card1 = RECT {
-                            left: ctx.s(16),
-                            top: ctx.s(16),
-                            right: ctx.s(464),
-                            bottom: ctx.s(188),
-                        };
-                        let card2 = RECT {
-                            left: ctx.s(16),
-                            top: ctx.s(200),
-                            right: ctx.s(464),
-                            bottom: ctx.s(416),
-                        };
-                        fill_round_rect(
-                            hdc,
-                            &card1,
-                            ctx.s(10),
-                            COLOR_CARD,
-                            COLOR_CARD_BORDER,
-                        );
-                        fill_round_rect(
-                            hdc,
-                            &card2,
-                            ctx.s(10),
-                            COLOR_CARD,
-                            COLOR_CARD_BORDER,
-                        );
-
-                        let mut header1 = RECT {
-                            left: ctx.s(32),
-                            top: ctx.s(27),
-                            right: ctx.s(448),
-                            bottom: ctx.s(43),
-                        };
-                        draw_text_font(
-                            hdc,
-                            "VERBINDUNG & FENSTER",
-                            &mut header1,
-                            COLOR_TEXT_MUTED,
-                            ctx.header_font,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                        let mut header2 = RECT {
-                            left: ctx.s(32),
-                            top: ctx.s(211),
-                            right: ctx.s(448),
-                            bottom: ctx.s(227),
-                        };
-                        draw_text_font(
-                            hdc,
-                            "SYSTEM & UPDATES",
-                            &mut header2,
-                            COLOR_TEXT_MUTED,
-                            ctx.header_font,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                        let mut version_label = RECT {
-                            left: ctx.s(320),
-                            top: ctx.s(211),
-                            right: ctx.s(448),
-                            bottom: ctx.s(227),
-                        };
-                        draw_text_font(
-                            hdc,
-                            concat!("v", env!("CARGO_PKG_VERSION")),
-                            &mut version_label,
-                            COLOR_TEXT_MUTED,
-                            ctx.header_font,
-                            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-
-                        let mut name_label = RECT {
-                            left: ctx.s(32),
-                            top: ctx.s(55),
-                            right: ctx.s(448),
-                            bottom: ctx.s(73),
-                        };
-                        draw_text_font(
-                            hdc,
-                            "Empfängername (AirPlay)",
-                            &mut name_label,
-                            COLOR_TEXT_SECONDARY,
-                            ctx.font,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-                        let edit_frame = RECT {
-                            left: ctx.s(32),
-                            top: ctx.s(75),
-                            right: ctx.s(448),
-                            bottom: ctx.s(107),
-                        };
-                        fill_round_rect(
-                            hdc,
-                            &edit_frame,
-                            ctx.s(6),
-                            COLOR_INPUT,
-                            COLOR_COMBO_BORDER,
-                        );
-                        let mut channel_label = RECT {
-                            left: ctx.s(32),
-                            top: ctx.s(237),
-                            right: ctx.s(448),
-                            bottom: ctx.s(255),
-                        };
-                        draw_text_font(
-                            hdc,
-                            "Update-Kanal",
-                            &mut channel_label,
-                            COLOR_TEXT_SECONDARY,
-                            ctx.font,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                        );
-
-                        let divider = RECT {
-                            left: ctx.s(16),
-                            top: ctx.s(431),
-                            right: ctx.s(464),
-                            bottom: ctx.s(432),
-                        };
-                        unsafe {
-                            let brush = CreateSolidBrush(COLOR_DIVIDER);
-                            FillRect(hdc, &divider, brush);
-                            DeleteObject(brush);
-                        }
-                    }
+                    controls::paint_dialog(ctx, hwnd, hdc);
                     unsafe {
                         EndPaint(hwnd, &paint);
                     }
@@ -1459,36 +900,9 @@ unsafe extern "system" fn settings_window_proc(
             }
         }
         WM_DRAWITEM => {
-            let dis = unsafe { &*(lparam.0 as *const DrawItemStruct) };
             if let Some(ctx) = dialog_context(hwnd) {
-                match dis.ctl_id as i32 {
-                    ID_FOCUS_CHECK => draw_checkbox(ctx, dis, ctx.focus_on_connect),
-                    ID_MAXIMIZED_CHECK => draw_checkbox(ctx, dis, ctx.start_maximized),
-                    ID_AUTO_CHECK => draw_checkbox(ctx, dis, ctx.auto_check_updates),
-                    ID_AUTOSTART_CHECK => draw_checkbox(ctx, dis, ctx.autostart),
-                    ID_CHANNEL_COMBO => draw_combo_item(ctx, dis),
-                    id if id == IDOK.0 => {
-                        let hovered = ctx.hovered_button == dis.hwnd_item;
-                        draw_button(ctx, dis, ButtonKind::Primary, hovered, ctx.bg_brush)
-                    }
-                    id if id == IDCANCEL.0 => {
-                        let hovered = ctx.hovered_button == dis.hwnd_item;
-                        draw_button(ctx, dis, ButtonKind::Secondary, hovered, ctx.bg_brush)
-                    }
-                    ID_OPEN_CONFIG_BUTTON => {
-                        let hovered = ctx.hovered_button == dis.hwnd_item;
-                        draw_button(ctx, dis, ButtonKind::Subtle, hovered, ctx.bg_brush)
-                    }
-                    ID_UPDATE_BUTTON => {
-                        let kind = if ctx.pending_update.is_some() && !ctx.update_busy {
-                            ButtonKind::Accent
-                        } else {
-                            ButtonKind::Secondary
-                        };
-                        let hovered = ctx.hovered_button == dis.hwnd_item;
-                        draw_button(ctx, dis, kind, hovered, ctx.card_brush)
-                    }
-                    _ => {}
+                unsafe {
+                    controls::handle_draw_item(ctx, lparam);
                 }
             }
             LRESULT(1)
