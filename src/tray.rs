@@ -14,14 +14,15 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
     LoadIconW, PostMessageW, SetForegroundWindow, TrackPopupMenu, HMENU, HWND_MESSAGE,
-    IDI_APPLICATION, MENU_ITEM_FLAGS, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    IDI_APPLICATION, MENU_ITEM_FLAGS, MF_GRAYED, MF_SEPARATOR, MF_STRING,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU,
-    WM_NULL, WM_RBUTTONUP, WS_POPUP,
+    SW_SHOWNORMAL, WM_NULL, WM_RBUTTONUP, WS_POPUP,
 };
 
 const TRAY_ID: u32 = 1;
@@ -34,11 +35,10 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_NAME: &str = "Rostfunk";
 
 const ID_STATUS: u32 = 1000;
-const ID_TOGGLE_AUTOSTART: u32 = 1001;
 const ID_DISCONNECT: u32 = 1002;
 const ID_QUIT: u32 = 1003;
-const ID_CHECK_UPDATE: u32 = 1004;
 const ID_INSTALL_UPDATE: u32 = 1005;
+const ID_OPEN_SETTINGS: u32 = 1006;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -72,9 +72,8 @@ pub enum TrayStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
-    ToggleAutostart,
     Disconnect,
-    CheckUpdate,
+    OpenSettings,
     InstallUpdate,
     Quit,
 }
@@ -149,12 +148,25 @@ impl Tray {
         *guard = version;
     }
 
-    pub fn toggle_autostart(&self) -> Result<(), Error> {
-        if is_autostart_enabled() {
-            disable_autostart()
-        } else {
-            enable_autostart()
-        }
+}
+
+pub fn open_in_default_editor(path: &std::path::Path) -> Result<(), Error> {
+    let operation = wide("open");
+    let file = wide(&path.to_string_lossy());
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(ptr::null()),
+            PCWSTR(ptr::null()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize > 32 {
+        Ok(())
+    } else {
+        Err(Error::from_thread())
     }
 }
 
@@ -238,16 +250,20 @@ fn remove_icon(hwnd: HWND) {
     }
 }
 
-fn set_tooltip(tooltip: &mut [u16; 128], text: &str) {
+fn copy_to_buffer(buffer: &mut [u16], text: &str) {
     let mut index = 0;
     for unit in text.encode_utf16() {
-        if index + 1 >= tooltip.len() {
+        if index + 1 >= buffer.len() {
             break;
         }
-        tooltip[index] = unit;
+        buffer[index] = unit;
         index += 1;
     }
-    tooltip[index] = 0;
+    buffer[index] = 0;
+}
+
+fn set_tooltip(tooltip: &mut [u16; 128], text: &str) {
+    copy_to_buffer(tooltip, text);
 }
 
 unsafe extern "system" fn tray_window_proc(
@@ -274,7 +290,6 @@ fn show_context_menu(hwnd: HWND) {
     };
 
     let connected = state.connected.load(Ordering::SeqCst);
-    let autostart = is_autostart_enabled();
     let update_version = state
         .update_version
         .lock()
@@ -286,7 +301,7 @@ fn show_context_menu(hwnd: HWND) {
         Err(_) => return,
     };
 
-    let built = build_menu(menu, connected, autostart, update_version.as_deref());
+    let built = build_menu(menu, connected, update_version.as_deref());
     if built.is_err() {
         let _ = unsafe { DestroyMenu(menu) };
         return;
@@ -315,16 +330,13 @@ fn show_context_menu(hwnd: HWND) {
     let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
 
     match command {
-        ID_TOGGLE_AUTOSTART => {
-            let _ = state.sender.send(TrayAction::ToggleAutostart);
-        }
         ID_DISCONNECT => {
             if connected {
                 let _ = state.sender.send(TrayAction::Disconnect);
             }
         }
-        ID_CHECK_UPDATE => {
-            let _ = state.sender.send(TrayAction::CheckUpdate);
+        ID_OPEN_SETTINGS => {
+            let _ = state.sender.send(TrayAction::OpenSettings);
         }
         ID_INSTALL_UPDATE => {
             let _ = state.sender.send(TrayAction::InstallUpdate);
@@ -339,7 +351,6 @@ fn show_context_menu(hwnd: HWND) {
 fn build_menu(
     menu: HMENU,
     connected: bool,
-    autostart: bool,
     update_version: Option<&str>,
 ) -> Result<(), Error> {
     let status_text = if connected {
@@ -349,18 +360,6 @@ fn build_menu(
     };
     append_menu(menu, MF_STRING | MF_GRAYED, ID_STATUS, status_text)?;
     append_separator(menu)?;
-
-    let autostart_flags = if autostart {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    };
-    append_menu(
-        menu,
-        autostart_flags,
-        ID_TOGGLE_AUTOSTART,
-        "Mit Windows starten",
-    )?;
 
     let disconnect_flags = if connected {
         MF_STRING
@@ -374,15 +373,12 @@ fn build_menu(
         "Verbindung trennen",
     )?;
     append_separator(menu)?;
-    match update_version {
-        Some(version) => {
-            let label = format!("Update installieren (v{version})");
-            append_menu(menu, MF_STRING, ID_INSTALL_UPDATE, &label)?;
-        }
-        None => {
-            append_menu(menu, MF_STRING, ID_CHECK_UPDATE, "Nach Updates suchen")?;
-        }
+    append_menu(menu, MF_STRING, ID_OPEN_SETTINGS, "Einstellungen...")?;
+    if let Some(version) = update_version {
+        let label = format!("Update installieren (v{version})");
+        append_menu(menu, MF_STRING, ID_INSTALL_UPDATE, &label)?;
     }
+    append_separator(menu)?;
     append_menu(menu, MF_STRING, ID_QUIT, "Beenden")?;
 
     Ok(())
@@ -397,7 +393,7 @@ fn append_separator(menu: HMENU) -> Result<(), Error> {
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR(ptr::null())) }
 }
 
-fn is_autostart_enabled() -> bool {
+pub fn is_autostart_enabled() -> bool {
     let subkey = wide(RUN_KEY);
     let name = wide(AUTOSTART_NAME);
     let mut key = HKEY::default();
@@ -428,7 +424,7 @@ fn is_autostart_enabled() -> bool {
     }
 }
 
-fn enable_autostart() -> Result<(), Error> {
+pub fn enable_autostart() -> Result<(), Error> {
     let executable = std::env::current_exe()
         .map_err(|error| Error::new(E_FAIL, format!("current_exe: {error}")))?;
     let command = format!("\"{}\"", executable.display());
@@ -477,7 +473,7 @@ fn enable_autostart() -> Result<(), Error> {
     }
 }
 
-fn disable_autostart() -> Result<(), Error> {
+pub fn disable_autostart() -> Result<(), Error> {
     let subkey = wide(RUN_KEY);
     let name = wide(AUTOSTART_NAME);
     let mut key = HKEY::default();

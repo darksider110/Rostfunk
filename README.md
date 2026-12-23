@@ -42,13 +42,27 @@ ISCC.exe installer\rostfunk.iss
 
 The installer is written to `installer\Output\Rostfunk-Setup.exe`.
 
+## Settings
+
+Rostfunk provides a native dark Windows Settings dialog, opened via **`Einstellungen...`** in the system tray. The dialog also includes a button to open `%APPDATA%\Rostfunk\config.ini` directly in the default text editor.
+
+Settings are stored in `%APPDATA%\Rostfunk\config.ini` (falling back to `./config.ini` if `APPDATA` is unset) using a simple `key=value` format:
+
+- `device_name`: AirPlay receiver name (default: `Rostfunk`).
+- `focus_on_connect`: bring the mirroring window to the foreground on connect (default: `true`).
+- `start_maximized`: start the mirroring window maximized (default: `false`).
+- `auto_check_updates`: automatically check for updates at startup (default: `true`).
+- `update_channel`: update channel, either `stable` (default) or `prerelease`.
+
+The dialog also controls Windows autostart (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+
 ## Updates
 
-Rostfunk checks for updates automatically at startup and from the system tray.
-Update checks query `https://api.github.com/repos/darksider110/Rostfunk/releases/latest`
-and expect a release asset named `rostfunk.exe`. Offline conditions and `404`
-responses are silently ignored. An optional `ROSTFUNK_GITHUB_TOKEN` environment
-variable can be set at runtime for authenticated GitHub API requests.
+Rostfunk checks for updates automatically at startup (when `auto_check_updates` is enabled) and can be checked manually from the Settings dialog via **`Jetzt nach Updates suchen`**, which shows inline status feedback inside the dialog. The dialog can also download and install an available update immediately.
+
+Update checks use the selected `update_channel`: `stable` queries `https://api.github.com/repos/darksider110/Rostfunk/releases/latest`, while `prerelease` queries `https://api.github.com/repos/darksider110/Rostfunk/releases?per_page=5` and picks the newest non-draft release. Releases are expected to provide a `rostfunk.exe` asset. When an update has been found, the system tray shows an optional **`Update installieren (v<version>)`** entry. Offline conditions and `404` responses are silently ignored during automatic checks. An optional `ROSTFUNK_GITHUB_TOKEN` environment variable can be set at runtime for authenticated GitHub API requests.
+
+If a release includes a `SHA256SUMS.txt` asset with an entry for `rostfunk.exe`, the downloaded executable is verified against that SHA-256 hash before the update is applied.
 
 ## Usage
 

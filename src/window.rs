@@ -2,6 +2,7 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use windows::core::{Error, PCWSTR};
 use windows::Win32::Foundation::{
@@ -9,12 +10,12 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-    GetMessageW, GetWindowLongW, IsIconic, IsZoomed, LoadIconW, PostMessageW, PostQuitMessage,
-    SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, MSG,
-    SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_APP, WM_CLOSE, WM_DESTROY, WM_SIZE,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WS_OVERLAPPEDWINDOW,
+    GetMessageW, GetWindowLongPtrW, GetWindowLongW, IsIconic, IsZoomed, LoadIconW, PostMessageW,
+    PostQuitMessage, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ShowWindowAsync, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA,
+    GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, MSG, SW_HIDE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_SIZE, WINDOW_EX_STYLE, WINDOW_STYLE, WS_OVERLAPPEDWINDOW,
 };
 
 const WINDOW_TITLE: &str = "Rostfunk";
@@ -71,9 +72,16 @@ pub enum WindowEvent {
     Quit,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
+struct StreamWindowBehavior {
+    focus_on_connect: AtomicBool,
+    start_maximized: AtomicBool,
+}
+
+#[derive(Debug, Clone)]
 pub struct Window {
     hwnd: HWND,
+    behavior: Arc<StreamWindowBehavior>,
 }
 
 // The HWND is only used as a destination for PostMessageW, which is thread-safe.
@@ -125,11 +133,25 @@ impl Window {
             )
         }?;
 
+        let behavior = Arc::new(StreamWindowBehavior {
+            focus_on_connect: AtomicBool::new(true),
+            start_maximized: AtomicBool::new(false),
+        });
         unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&behavior) as isize);
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
 
-        Ok(Self { hwnd })
+        Ok(Self { hwnd, behavior })
+    }
+
+    pub fn set_stream_window_behavior(&self, focus_on_connect: bool, start_maximized: bool) {
+        self.behavior
+            .focus_on_connect
+            .store(focus_on_connect, Ordering::SeqCst);
+        self.behavior
+            .start_maximized
+            .store(start_maximized, Ordering::SeqCst);
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -272,29 +294,40 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn show_and_focus(hwnd: HWND) {
+fn show_stream_window(hwnd: HWND, focus_on_connect: bool, start_maximized: bool) {
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
-        );
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_NOTOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
-        );
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(hwnd);
+        if focus_on_connect {
+            if start_maximized {
+                let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(hwnd);
+        } else {
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+            if start_maximized {
+                let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+            }
+        }
     }
 }
 
@@ -306,7 +339,18 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         WM_APP_STREAM_STARTED => {
-            show_and_focus(hwnd);
+            let behavior_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+                as *const StreamWindowBehavior;
+            let (focus_on_connect, start_maximized) = if behavior_ptr.is_null() {
+                (true, false)
+            } else {
+                let behavior = unsafe { &*behavior_ptr };
+                (
+                    behavior.focus_on_connect.load(Ordering::SeqCst),
+                    behavior.start_maximized.load(Ordering::SeqCst),
+                )
+            };
+            show_stream_window(hwnd, focus_on_connect, start_maximized);
             LRESULT(0)
         }
         WM_APP_STREAM_STOPPED => {
