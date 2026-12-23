@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
@@ -342,30 +343,159 @@ impl<'a> Parser<'a> {
 }
 
 fn trim_version_prefix(tag: &str) -> &str {
-    tag.trim().trim_start_matches(['v', 'V'])
+    let trimmed = tag.trim();
+    if let Some(rest) = trimmed.strip_prefix('v') {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix('V') {
+        rest
+    } else {
+        trimmed
+    }
 }
 
-fn numeric_component(part: &str) -> Option<u64> {
-    let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() { None } else { digits.parse().ok() }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Option<Vec<String>>,
 }
 
-fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.major
+            .cmp(&other.major)
+            .then_with(|| self.minor.cmp(&other.minor))
+            .then_with(|| self.patch.cmp(&other.patch))
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => compare_prerelease(a, b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn compare_prerelease(a: &[String], b: &[String]) -> Ordering {
+    for (left, right) in a.iter().zip(b.iter()) {
+        let ordering = compare_prerelease_identifier(left, right);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn compare_prerelease_identifier(a: &str, b: &str) -> Ordering {
+    let a_numeric = !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit());
+    let b_numeric = !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
+    match (a_numeric, b_numeric) {
+        (true, true) => {
+            let ordering = a
+                .parse::<u64>()
+                .ok()
+                .zip(b.parse::<u64>().ok())
+                .map(|(left, right)| left.cmp(&right));
+            match ordering {
+                Some(Ordering::Equal) | None => a.cmp(b),
+                Some(order) => order,
+            }
+        }
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => match (split_alpha_numeric_suffix(a), split_alpha_numeric_suffix(b)) {
+            (Some((a_prefix, a_number)), Some((b_prefix, b_number))) if a_prefix == b_prefix => {
+                match a_number.cmp(&b_number) {
+                    Ordering::Equal => a.cmp(b),
+                    order => order,
+                }
+            }
+            _ => a.cmp(b),
+        },
+    }
+}
+
+fn split_alpha_numeric_suffix(identifier: &str) -> Option<(&str, u64)> {
+    let prefix_len = identifier
+        .bytes()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .count();
+    if prefix_len == 0 || prefix_len == identifier.len() {
+        return None;
+    }
+    let (prefix, suffix) = identifier.split_at(prefix_len);
+    if !suffix.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u64>().ok().map(|number| (prefix, number))
+}
+
+fn parse_numeric_component(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u64>().ok()
+}
+
+fn parse_semver(version: &str) -> Option<SemVer> {
     let cleaned = trim_version_prefix(version);
     if cleaned.is_empty() {
         return None;
     }
-    let mut parts = cleaned.split('.');
-    let major = numeric_component(parts.next()?)?;
-    let minor = match parts.next() {
-        Some(p) => numeric_component(p)?,
-        None => 0,
+
+    let (without_build, _build) = match cleaned.split_once('+') {
+        Some((core, build)) => {
+            if build.is_empty()
+                || !build
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+            {
+                return None;
+            }
+            (core, Some(build))
+        }
+        None => (cleaned, None),
     };
-    let patch = match parts.next() {
-        Some(p) => numeric_component(p)?,
-        None => 0,
+
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((core, pre)) => {
+            if pre.is_empty()
+                || pre.split('.').any(|identifier| {
+                    identifier.is_empty()
+                        || !identifier
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+            {
+                return None;
+            }
+            (core, Some(pre))
+        }
+        None => (without_build, None),
     };
-    Some((major, minor, patch))
+
+    let mut parts = core.split('.');
+    let major = parse_numeric_component(parts.next()?)?;
+    let minor = parse_numeric_component(parts.next()?)?;
+    let patch = parse_numeric_component(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let prerelease = prerelease.map(|pre| pre.split('.').map(str::to_string).collect());
+
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
 }
 
 fn is_newer(candidate: &str, current: &str) -> bool {
@@ -517,7 +647,7 @@ pub fn check_for_update(channel: &str) -> Result<Option<UpdateInfo>, String> {
         let Some(releases) = root.as_arr() else {
             return Ok(None);
         };
-        let mut best: Option<((u64, u64, u64), UpdateInfo)> = None;
+        let mut best: Option<(SemVer, UpdateInfo)> = None;
         for release in releases {
             if release.get("draft").and_then(Json::as_bool).unwrap_or(false) {
                 continue;
@@ -528,7 +658,10 @@ pub fn check_for_update(channel: &str) -> Result<Option<UpdateInfo>, String> {
             let Some(parsed) = parse_semver(&info.version) else {
                 continue;
             };
-            if best.as_ref().is_none_or(|(best_version, _)| parsed > *best_version) {
+            if best
+                .as_ref()
+                .is_none_or(|(best_version, _)| parsed.cmp(best_version) == Ordering::Greater)
+            {
                 best = Some((parsed, info));
             }
         }
@@ -544,6 +677,13 @@ pub fn check_for_update(channel: &str) -> Result<Option<UpdateInfo>, String> {
     let Some(root) = Parser::new(&body).parse_document() else {
         return Ok(None);
     };
+    if root
+        .get("prerelease")
+        .and_then(Json::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
     Ok(release_to_update(&root, token.as_deref()))
 }
 
@@ -792,3 +932,80 @@ pub fn schedule_replace(staged: &StagedUpdate) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(version: &str) -> SemVer {
+        parse_semver(version).unwrap_or_else(|| panic!("expected valid SemVer: {version}"))
+    }
+
+    #[test]
+    fn prerelease_precedence_chain() {
+        let ordered = [
+            "0.2.1",
+            "0.2.2-rc1",
+            "0.2.2-rc2",
+            "0.2.2-rc10",
+            "0.2.2",
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                parse(pair[0]) < parse(pair[1]),
+                "expected {} < {}",
+                pair[0],
+                pair[1]
+            );
+            assert!(is_newer(pair[1], pair[0]));
+            assert!(!is_newer(pair[0], pair[1]));
+        }
+    }
+
+    #[test]
+    fn dot_separated_prerelease_numeric_order() {
+        let ordered = ["0.2.2-rc.2", "0.2.2-rc.10", "0.2.2"];
+        for pair in ordered.windows(2) {
+            assert!(
+                parse(pair[0]) < parse(pair[1]),
+                "expected {} < {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_and_invalid_versions() {
+        assert_eq!(parse("v0.2.2"), parse("0.2.2"));
+        assert_eq!(parse("V0.2.2"), parse("0.2.2"));
+        assert_eq!(parse("  v0.2.2  "), parse("0.2.2"));
+
+        for invalid in ["vv0.2.2", "0.2.2foo", "0.2.2.1", "0.2.2-"] {
+            assert!(
+                parse_semver(invalid).is_none(),
+                "expected {invalid} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn build_metadata_is_ignored_for_precedence() {
+        assert_eq!(parse("0.2.2-rc1+build.5"), parse("0.2.2-rc1"));
+        assert_eq!(parse("0.2.2+build.5"), parse("0.2.2"));
+        assert!(!is_newer("0.2.2+build.5", "0.2.2"));
+        assert!(parse_semver("0.2.2+").is_none());
+    }
+
+    #[test]
+    fn sha256sums_extracts_rostfunk_exe() {
+        let hash = "A".repeat(64);
+        let text = format!("{hash}  rostfunk.exe\n");
+        assert_eq!(parse_sha256sums(&text), Some("a".repeat(64)));
+
+        let lower_hash = "0123456789abcdef".repeat(4);
+        let text = format!("{lower_hash}  rostfunk.exe");
+        assert_eq!(parse_sha256sums(&text), Some(lower_hash));
+    }
+}
+
