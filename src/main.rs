@@ -23,7 +23,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::i18n::Strings;
 use crate::tray::{Tray, TrayAction, TrayStatus};
-use crate::updater::UpdateInfo;
+use crate::updater::{StagedUpdate, UpdateInfo};
 use crate::video::VideoRenderer;
 use crate::window::{Window, WindowEvent};
 use windows::core::PCWSTR;
@@ -58,6 +58,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (command_tx, command_rx) = mpsc::unbounded_channel::<AirPlayCommand>();
     let available_update: Arc<Mutex<Option<UpdateInfo>>> = Arc::new(Mutex::new(None));
+    let staged_update: Arc<Mutex<Option<StagedUpdate>>> = Arc::new(Mutex::new(None));
+    if std::env::args().any(|arg| arg == "--updated") {
+        let strings = Strings::for_language(settings.resolved_language());
+        tray.notify_info(
+            strings.notify_title,
+            &strings.updated_toast(env!("CARGO_PKG_VERSION")),
+        );
+    }
 
     spawn_airplay_thread(
         window.clone(),
@@ -69,12 +77,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     spawn_tray_action_thread(
         window.clone(),
         tray.clone(),
-        command_tx,
+        command_tx.clone(),
         Arc::clone(&available_update),
+        Arc::clone(&staged_update),
         settings.clone(),
         Arc::clone(&device_name),
     );
-    spawn_startup_update_check(tray, available_update, settings);
+    spawn_startup_update_check(
+        window.clone(),
+        tray,
+        command_tx,
+        available_update,
+        staged_update,
+        settings,
+    );
 
     window.run_message_loop();
 
@@ -164,20 +180,58 @@ fn store_update(
 }
 
 fn spawn_startup_update_check(
+    window: Window,
     tray: Tray,
+    commands: UnboundedSender<AirPlayCommand>,
     available_update: Arc<Mutex<Option<UpdateInfo>>>,
+    staged_update: Arc<Mutex<Option<StagedUpdate>>>,
     settings: config::Settings,
 ) {
     if !settings.auto_check_updates {
         return;
     }
     let update_channel = settings.update_channel.clone();
+    let auto_install = settings.auto_install_updates;
     let _ = thread::Builder::new()
         .name("rostfunk-update-startup".to_owned())
         .spawn(move || {
             thread::sleep(Duration::from_secs(2));
-            if let Ok(Some(info)) = updater::check_for_update(&update_channel) {
+            let Ok(Some(info)) = updater::check_for_update(&update_channel) else {
+                return;
+            };
+            if !auto_install {
                 store_update(&tray, &available_update, info);
+                return;
+            }
+            match updater::download_and_verify_update(&info, |_| {}) {
+                Ok(staged) => {
+                    *staged_update
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(staged.clone());
+                    match updater::schedule_replace(&staged) {
+                        Ok(()) => {
+                            let _ = commands.send(AirPlayCommand::Quit);
+                            let _ = window.send_event(WindowEvent::Quit);
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "[Rostfunk] Update konnte nicht installiert werden: {error}"
+                            );
+                            store_update(&tray, &available_update, info);
+                            let strings = Strings::for_language(tray.language());
+                            tray.notify_info(
+                                strings.notify_title,
+                                &strings.update_error(&error),
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("[Rostfunk] Update konnte nicht geladen werden: {error}");
+                    store_update(&tray, &available_update, info);
+                    let strings = Strings::for_language(tray.language());
+                    tray.notify_info(strings.notify_title, &strings.update_error(&error));
+                }
             }
         });
 }
@@ -205,6 +259,7 @@ fn spawn_tray_action_thread(
     tray: Tray,
     commands: UnboundedSender<AirPlayCommand>,
     available_update: Arc<Mutex<Option<UpdateInfo>>>,
+    staged_update: Arc<Mutex<Option<StagedUpdate>>>,
     settings: config::Settings,
     device_name: Arc<Mutex<String>>,
 ) {
@@ -255,35 +310,107 @@ fn spawn_tray_action_thread(
                                 tray.set_status(TrayStatus::Ready);
                             }
                         };
-                        settings_ui::show_settings_dialog(
-                            window.hwnd(),
-                            &current,
-                            &mut on_change,
-                        );
-                    }
-                    TrayAction::InstallUpdate => {
-                        let info = available_update
+                        let initial_update = available_update
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
-                        if let Some(info) = info {
-                            let window = window.clone();
-                            let commands = commands.clone();
-                            let _ = thread::Builder::new()
-                                .name("rostfunk-update-install".to_owned())
-                                .spawn(move || {
-                                    match updater::download_and_schedule_replace(&info) {
-                                        Ok(()) => {
-                                            let _ = commands.send(AirPlayCommand::Quit);
-                                            let _ = window.send_event(WindowEvent::Quit);
-                                        }
-                                        Err(error) => {
-                                            eprintln!("[Rostfunk] Update konnte nicht installiert werden: {error}");
-                                        }
-                                    }
-                                });
+                        let initial_staged = staged_update
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if settings_ui::show_settings_dialog(
+                            window.hwnd(),
+                            &current,
+                            initial_update,
+                            initial_staged,
+                            &mut on_change,
+                        ) {
+                            let _ = commands.send(AirPlayCommand::Quit);
+                            let _ = window.send_event(WindowEvent::Quit);
+                            break;
                         }
                     }
+                    TrayAction::InstallUpdate => {
+                        let staged = staged_update
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        if let Some(staged) = staged {
+                            match updater::schedule_replace(&staged) {
+                                Ok(()) => {
+                                    let _ = commands.send(AirPlayCommand::Quit);
+                                    let _ = window.send_event(WindowEvent::Quit);
+                                    break;
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "[Rostfunk] Update konnte nicht installiert werden: {error}"
+                                    );
+                                    let strings = Strings::for_language(tray.language());
+                                    tray.notify_info(
+                                        strings.notify_title,
+                                        &strings.update_error(&error),
+                                    );
+                                }
+                            }
+                        } else {
+                            let info = available_update
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            if let Some(info) = info {
+                                let window = window.clone();
+                                let commands = commands.clone();
+                                let tray = tray.clone();
+                                let staged_update = Arc::clone(&staged_update);
+                                let _ = thread::Builder::new()
+                                    .name("rostfunk-update-install".to_owned())
+                                    .spawn(move || {
+                                        match updater::download_and_verify_update(&info, |_| {}) {
+                                            Ok(staged) => {
+                                                *staged_update
+                                                    .lock()
+                                                    .unwrap_or_else(
+                                                        std::sync::PoisonError::into_inner,
+                                                    ) = Some(staged.clone());
+                                                match updater::schedule_replace(&staged) {
+                                                    Ok(()) => {
+                                                        let _ =
+                                                            commands.send(AirPlayCommand::Quit);
+                                                        let _ = window
+                                                            .send_event(WindowEvent::Quit);
+                                                    }
+                                                    Err(error) => {
+                                                        eprintln!(
+                                                            "[Rostfunk] Update konnte nicht installiert werden: {error}"
+                                                        );
+                                                        let strings = Strings::for_language(
+                                                            tray.language(),
+                                                        );
+                                                        tray.notify_info(
+                                                            strings.notify_title,
+                                                            &strings.update_error(&error),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Err(error) => {
+                                                eprintln!(
+                                                    "[Rostfunk] Update konnte nicht geladen werden: {error}"
+                                                );
+                                                let strings =
+                                                    Strings::for_language(tray.language());
+                                                tray.notify_info(
+                                                    strings.notify_title,
+                                                    &strings.update_error(&error),
+                                                );
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                    }
+
                     TrayAction::Quit => {
                         let _ = commands.send(AirPlayCommand::Quit);
                         let _ = window.send_event(WindowEvent::Quit);

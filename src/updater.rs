@@ -3,6 +3,8 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RELEASES_URL: &str = "https://api.github.com/repos/darksider110/Rostfunk/releases/latest";
@@ -15,6 +17,19 @@ pub struct UpdateInfo {
     pub version: String,
     pub download_url: String,
     pub sha256: Option<String>,
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedUpdate {
+    pub version: String,
+    pub exe_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum UpdateProgress {
+    Downloading { downloaded: u64, total: Option<u64> },
+    Verifying,
 }
 
 fn github_token() -> Option<String> {
@@ -54,6 +69,7 @@ fn run_curl(args: &[String], token: Option<&str>) -> Option<std::process::Output
 enum Json {
     Str(String),
     Bool(bool),
+    Number(u64),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
     Other,
@@ -77,6 +93,13 @@ impl Json {
     fn as_bool(&self) -> Option<bool> {
         match self {
             Json::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Number(value) => Some(*value),
             _ => None,
         }
     }
@@ -135,8 +158,10 @@ impl<'a> Parser<'a> {
                 Some(Json::Other)
             }
             b'-' | b'0'..=b'9' => {
+                let start = self.pos;
                 self.parse_number()?;
-                Some(Json::Other)
+                let text = std::str::from_utf8(self.bytes.get(start..self.pos)?).ok()?;
+                Some(text.parse::<u64>().map(Json::Number).unwrap_or(Json::Other))
             }
             _ => None,
         }
@@ -430,6 +455,7 @@ fn release_to_update(root: &Json, token: Option<&str>) -> Option<UpdateInfo> {
     if download_url.is_empty() {
         return None;
     }
+    let size = asset.get("size").and_then(Json::as_u64);
     let sha256 = find_asset(assets, SHA256SUMS_NAME)
         .and_then(|sums| asset_url(sums, token))
         .filter(|url| !url.is_empty())
@@ -439,6 +465,7 @@ fn release_to_update(root: &Json, token: Option<&str>) -> Option<UpdateInfo> {
         version,
         download_url: download_url.to_string(),
         sha256,
+        size,
     })
 }
 
@@ -552,7 +579,7 @@ for ($i = 0; $i -lt 120; $i++) {
 Remove-Item -LiteralPath $NewExe -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $ScriptPath -Force -ErrorAction SilentlyContinue
 if ($replaced -and (Test-Path -LiteralPath $TargetExe)) {
-    Start-Process -FilePath $TargetExe
+    Start-Process -FilePath $TargetExe -ArgumentList '--updated'
 }
 "#
 }
@@ -587,11 +614,14 @@ fn verify_sha256(path: &PathBuf) -> Result<String, String> {
     Err("failed to parse SHA256 from certutil.exe output".to_string())
 }
 
-pub fn download_and_schedule_replace(info: &UpdateInfo) -> Result<(), String> {
+pub fn download_and_verify_update<F: FnMut(UpdateProgress)>(
+    info: &UpdateInfo,
+    mut on_progress: F,
+) -> Result<StagedUpdate, String> {
     let temp_dir = std::env::temp_dir();
     let safe_version = sanitize_version(&info.version);
     let new_exe = temp_dir.join(format!("rostfunk-update-{safe_version}.exe"));
-    let script_path = temp_dir.join("rostfunk-apply-update.ps1");
+    remove_quietly(&new_exe);
 
     let token = github_token();
     let accept = if token.is_some() {
@@ -619,14 +649,70 @@ pub fn download_and_schedule_replace(info: &UpdateInfo) -> Result<(), String> {
     args.push(new_exe.to_string_lossy().into_owned());
     args.push(info.download_url.clone());
 
-    let output = run_curl(&args, token.as_deref())
-        .ok_or_else(|| "failed to launch curl.exe".to_string())?;
-    if !output.status.success() {
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(&args);
+    cmd.stdin(if token.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| "failed to launch curl.exe".to_string())?;
+    if let Some(token) = token.as_deref() {
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(curl_config(token).as_bytes()).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                remove_quietly(&new_exe);
+                return Err("failed to authenticate update download".to_string());
+            }
+        }
+    }
+
+    on_progress(UpdateProgress::Downloading {
+        downloaded: 0,
+        total: info.size,
+    });
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let downloaded = fs::metadata(&new_exe).map(|m| m.len()).unwrap_or(0);
+                on_progress(UpdateProgress::Downloading {
+                    downloaded,
+                    total: info.size,
+                });
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                remove_quietly(&new_exe);
+                return Err("failed while downloading update".to_string());
+            }
+        }
+    };
+    if !status.success() {
         remove_quietly(&new_exe);
         return Err("failed to download update".to_string());
     }
 
-    let metadata = fs::metadata(&new_exe).map_err(|_| "downloaded update not found".to_string())?;
+    let downloaded = fs::metadata(&new_exe).map(|m| m.len()).unwrap_or(0);
+    on_progress(UpdateProgress::Downloading {
+        downloaded,
+        total: info.size,
+    });
+    on_progress(UpdateProgress::Verifying);
+
+    let metadata = fs::metadata(&new_exe).map_err(|_| {
+        remove_quietly(&new_exe);
+        "downloaded update not found".to_string()
+    })?;
     if metadata.len() < 2 {
         remove_quietly(&new_exe);
         return Err("downloaded update is empty".to_string());
@@ -657,17 +743,26 @@ pub fn download_and_schedule_replace(info: &UpdateInfo) -> Result<(), String> {
         }
     }
 
+    Ok(StagedUpdate {
+        version: info.version.clone(),
+        exe_path: new_exe,
+    })
+}
+
+pub fn schedule_replace(staged: &StagedUpdate) -> Result<(), String> {
+    if !staged.exe_path.is_file() {
+        return Err("downloaded update not found".to_string());
+    }
+    let temp_dir = std::env::temp_dir();
+    let script_path = temp_dir.join("rostfunk-apply-update.ps1");
     fs::write(&script_path, updater_script()).map_err(|_| {
-        remove_quietly(&new_exe);
         "failed to write updater script".to_string()
     })?;
 
-    let current_exe = std::env::current_exe()
-        .map_err(|_| {
-            remove_quietly(&new_exe);
-            remove_quietly(&script_path);
-            "failed to resolve current executable".to_string()
-        })?;
+    let current_exe = std::env::current_exe().map_err(|_| {
+        remove_quietly(&script_path);
+        "failed to resolve current executable".to_string()
+    })?;
 
     let mut cmd = Command::new("powershell.exe");
     cmd.args([
@@ -681,7 +776,7 @@ pub fn download_and_schedule_replace(info: &UpdateInfo) -> Result<(), String> {
         "-ProcessId",
         &std::process::id().to_string(),
         "-NewExe",
-        &new_exe.to_string_lossy(),
+        &staged.exe_path.to_string_lossy(),
         "-TargetExe",
         &current_exe.to_string_lossy(),
         "-ScriptPath",
@@ -692,7 +787,6 @@ pub fn download_and_schedule_replace(info: &UpdateInfo) -> Result<(), String> {
     cmd.stderr(Stdio::null());
     cmd.creation_flags(CREATE_NO_WINDOW);
     if cmd.spawn().is_err() {
-        remove_quietly(&new_exe);
         remove_quietly(&script_path);
         return Err("failed to launch updater script".to_string());
     }

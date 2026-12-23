@@ -8,10 +8,13 @@ use crate::i18n::Strings;
 
 use super::theme::*;
 use super::{
-    read_text, DialogContext, ID_AUDIO_COMBO, ID_AUTO_CHECK, ID_AUTOSTART_CHECK,
-    ID_CHANNEL_COMBO, ID_DONE_BUTTON, ID_FOCUS_CHECK, ID_LANGUAGE_COMBO, ID_MAXIMIZED_CHECK,
-    ID_OPEN_CONFIG_BUTTON, ID_UPDATE_BUTTON,
+    read_text, DialogContext, UpdateUiStatus, ID_AUDIO_COMBO, ID_AUTO_CHECK,
+    ID_AUTO_INSTALL_CHECK, ID_AUTOSTART_CHECK, ID_CHANNEL_COMBO, ID_DONE_BUTTON, ID_FOCUS_CHECK,
+    ID_LANGUAGE_COMBO, ID_MAXIMIZED_CHECK, ID_OPEN_CONFIG_BUTTON, ID_UPDATE_BUTTON,
+    ID_UPDATE_PROGRESS,
 };
+
+const COLOR_PROGRESS_TRACK: u32 = 0x003C_312B;
 
 const ODS_SELECTED: u32 = 0x0001;
 
@@ -304,12 +307,86 @@ fn draw_combo_item(ctx: &DialogContext, dis: &DrawItemStruct) {
     );
 }
 
+fn draw_progress_bar(ctx: &DialogContext, dis: &DrawItemStruct) {
+    let hdc = dis.hdc;
+    let rect = dis.rc_item;
+    unsafe {
+        FillRect(hdc, &rect, ctx.card_brush);
+    }
+    let width = (rect.right - rect.left).max(0);
+    if width <= 0 {
+        return;
+    }
+    let height = (rect.bottom - rect.top).max(0);
+    fill_round_rect(
+        hdc,
+        &rect,
+        (height / 2).max(1),
+        COLOR_PROGRESS_TRACK,
+        COLOR_PROGRESS_TRACK,
+    );
+    let mut percent: Option<i32> = None;
+    let fill_rect = match &ctx.update_status {
+        UpdateUiStatus::Downloading { downloaded, total } => {
+            if let Some(total) = total.filter(|total| *total > 0) {
+                let ratio = (*downloaded as f64 / total as f64).clamp(0.0, 1.0);
+                let fill_width = (width as f64 * ratio).round() as i32;
+                percent = Some((ratio * 100.0).round() as i32);
+                Some(RECT {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.left + fill_width,
+                    bottom: rect.bottom,
+                })
+            } else {
+                let segment = ((width * 35) / 100).max(ctx.s(24)).min(width);
+                let travel = width + segment;
+                let phase = (ctx.progress_phase as i32).wrapping_mul(ctx.s(8).max(1));
+                let offset = (phase % travel) - segment;
+                let left = rect.left + offset.clamp(0, width - segment);
+                Some(RECT {
+                    left,
+                    top: rect.top,
+                    right: left + segment,
+                    bottom: rect.bottom,
+                })
+            }
+        }
+        UpdateUiStatus::Verifying => Some(rect),
+        _ => None,
+    };
+    if let Some(fill) = fill_rect {
+        if fill.right > fill.left {
+            fill_round_rect(
+                hdc,
+                &fill,
+                (height / 2).max(1),
+                COLOR_STATUS_UPDATE,
+                COLOR_STATUS_UPDATE,
+            );
+        }
+    }
+    if let Some(percent) = percent {
+        let label = format!("{percent}%");
+        let mut text_rect = rect;
+        draw_text_font(
+            hdc,
+            &label,
+            &mut text_rect,
+            COLOR_WHITE,
+            ctx.font,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+}
+
 pub(super) unsafe fn handle_draw_item(ctx: &DialogContext, lparam: LPARAM) {
     let dis = unsafe { &*(lparam.0 as *const DrawItemStruct) };
     match dis.ctl_id as i32 {
         ID_FOCUS_CHECK => draw_checkbox(ctx, dis, ctx.focus_on_connect),
         ID_MAXIMIZED_CHECK => draw_checkbox(ctx, dis, ctx.start_maximized),
         ID_AUTO_CHECK => draw_checkbox(ctx, dis, ctx.auto_check_updates),
+        ID_AUTO_INSTALL_CHECK => draw_checkbox(ctx, dis, ctx.auto_install_updates),
         ID_AUTOSTART_CHECK => draw_checkbox(ctx, dis, ctx.autostart),
         ID_CHANNEL_COMBO | ID_LANGUAGE_COMBO | ID_AUDIO_COMBO => draw_combo_item(ctx, dis),
         ID_DONE_BUTTON => {
@@ -321,7 +398,9 @@ pub(super) unsafe fn handle_draw_item(ctx: &DialogContext, lparam: LPARAM) {
             draw_button(ctx, dis, ButtonKind::Subtle, hovered, ctx.bg_brush)
         }
         ID_UPDATE_BUTTON => {
-            let kind = if ctx.pending_update.is_some() && !ctx.update_busy {
+            let kind = if (ctx.pending_update.is_some() || ctx.staged_update.is_some())
+                && !ctx.update_busy
+            {
                 ButtonKind::Accent
             } else {
                 ButtonKind::Secondary
@@ -329,6 +408,7 @@ pub(super) unsafe fn handle_draw_item(ctx: &DialogContext, lparam: LPARAM) {
             let hovered = ctx.hovered_button == dis.hwnd_item;
             draw_button(ctx, dis, kind, hovered, ctx.card_brush)
         }
+        ID_UPDATE_PROGRESS => draw_progress_bar(ctx, dis),
         _ => {}
     }
 }
@@ -353,7 +433,7 @@ if unsafe {
         left: ctx.s(16),
         top: ctx.s(255),
         right: ctx.s(464),
-        bottom: ctx.s(471),
+        bottom: ctx.s(526),
     };
     fill_round_rect(
         hdc,
@@ -485,9 +565,9 @@ if unsafe {
 
     let divider = RECT {
         left: ctx.s(16),
-        top: ctx.s(486),
+        top: ctx.s(542),
         right: ctx.s(464),
-        bottom: ctx.s(487),
+        bottom: ctx.s(543),
     };
     unsafe {
         let brush = CreateSolidBrush(COLOR_DIVIDER);

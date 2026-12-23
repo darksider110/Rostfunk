@@ -54,25 +54,33 @@ pub struct Strings {
     pub audio_output_default: &'static str,
     pub audio_output_unavailable: &'static str,
     pub auto_update_check: &'static str,
+    pub auto_install_check: &'static str,
     pub autostart_check: &'static str,
     pub update_search_button: &'static str,
     pub update_searching_button: &'static str,
     pub update_searching_status: &'static str,
     pub update_downloading_status: &'static str,
-    pub update_installing_button: &'static str,
-    pub update_install_button: &'static str,
+    pub update_downloading_button: &'static str,
+    pub update_verifying_status: &'static str,
+    pub update_verifying_button: &'static str,
+    pub update_download_prefix: &'static str,
+    pub update_download_suffix: &'static str,
+    pub update_install_now_prefix: &'static str,
+    pub update_install_now_suffix: &'static str,
     pub update_up_to_date_prefix: &'static str,
     pub update_up_to_date_suffix: &'static str,
     pub update_available_prefix: &'static str,
     pub update_available_suffix: &'static str,
     pub update_error_prefix: &'static str,
     pub update_error_suffix: &'static str,
-    pub update_downloaded: &'static str,
+    pub update_ready_status: &'static str,
     pub open_config_button: &'static str,
     pub done_button: &'static str,
     pub notify_title: &'static str,
     pub notify_alac_body: &'static str,
     pub notify_short_stream_body: &'static str,
+    pub toast_updated_prefix: &'static str,
+    pub toast_updated_suffix: &'static str,
 
     // Tray
     pub status_ready: &'static str,
@@ -124,6 +132,27 @@ impl Strings {
         )
     }
 
+    pub fn download_update(&self, version: &str) -> String {
+        format!(
+            "{}{}{}",
+            self.update_download_prefix, version, self.update_download_suffix
+        )
+    }
+
+    pub fn install_now(&self, version: &str) -> String {
+        format!(
+            "{}{}{}",
+            self.update_install_now_prefix, version, self.update_install_now_suffix
+        )
+    }
+
+    pub fn updated_toast(&self, version: &str) -> String {
+        format!(
+            "{}{}{}",
+            self.toast_updated_prefix, version, self.toast_updated_suffix
+        )
+    }
+
     pub fn status(&self, connected: bool) -> &'static str {
         if connected {
             self.status_connected
@@ -154,25 +183,33 @@ static DE: Strings = Strings {
     audio_output_default: "Systemstandard",
     audio_output_unavailable: "Nicht verfügbar",
     auto_update_check: "Beim Start automatisch nach Updates suchen",
+    auto_install_check: "Updates automatisch herunterladen und installieren",
     autostart_check: "Mit Windows starten",
     update_search_button: "Jetzt nach Updates suchen",
     update_searching_button: "Suche...",
     update_searching_status: "Suche nach Updates...",
     update_downloading_status: "Update wird heruntergeladen...",
-    update_installing_button: "Wird installiert...",
-    update_install_button: "Update installieren",
+    update_downloading_button: "Lädt herunter...",
+    update_verifying_status: "Update wird überprüft...",
+    update_verifying_button: "Überprüfe...",
+    update_download_prefix: "Update herunterladen (v",
+    update_download_suffix: ")",
+    update_install_now_prefix: "Jetzt installieren (v",
+    update_install_now_suffix: ")",
     update_up_to_date_prefix: "Rostfunk ist aktuell (v",
     update_up_to_date_suffix: ").",
     update_available_prefix: "Update verfügbar: v",
     update_available_suffix: "",
     update_error_prefix: "Fehler: ",
     update_error_suffix: "",
-    update_downloaded: "Update heruntergeladen. Rostfunk wird beendet...",
+    update_ready_status: "Update heruntergeladen und überprüft.",
     open_config_button: "config.ini öffnen",
     done_button: "Fertig",
     notify_title: "Rostfunk",
     notify_alac_body: "Reines AirPlay-Audio (ALAC) wird nicht unterstützt. Bitte Bildschirmspiegelung nutzen.",
     notify_short_stream_body: "Verbindung vom Sender beendet – bei geschützten Inhalten (FairPlay DRM, z. B. Apple Music / YouTube) wird die Wiedergabe blockiert.",
+    toast_updated_prefix: "Rostfunk wurde auf v",
+    toast_updated_suffix: " aktualisiert",
 
     status_ready: "Status: Bereit",
     status_connected: "Status: Verbunden",
@@ -204,25 +241,33 @@ static EN: Strings = Strings {
     audio_output_default: "System default",
     audio_output_unavailable: "Unavailable",
     auto_update_check: "Check for updates automatically at startup",
+    auto_install_check: "Automatically download and install updates",
     autostart_check: "Start with Windows",
     update_search_button: "Check for updates now",
     update_searching_button: "Checking...",
     update_searching_status: "Checking for updates...",
     update_downloading_status: "Downloading update...",
-    update_installing_button: "Installing...",
-    update_install_button: "Install update",
+    update_downloading_button: "Downloading...",
+    update_verifying_status: "Verifying update...",
+    update_verifying_button: "Verifying...",
+    update_download_prefix: "Download update (v",
+    update_download_suffix: ")",
+    update_install_now_prefix: "Install now (v",
+    update_install_now_suffix: ")",
     update_up_to_date_prefix: "Rostfunk is up to date (v",
     update_up_to_date_suffix: ").",
     update_available_prefix: "Update available: v",
     update_available_suffix: "",
     update_error_prefix: "Error: ",
     update_error_suffix: "",
-    update_downloaded: "Update downloaded. Rostfunk is closing...",
+    update_ready_status: "Update downloaded and verified.",
     open_config_button: "Open config.ini",
     done_button: "Done",
     notify_title: "Rostfunk",
     notify_alac_body: "Audio-only AirPlay (ALAC) is not supported. Please use Screen Mirroring.",
     notify_short_stream_body: "Stream ended by sender – protected content (FairPlay DRM, e.g. Apple Music / YouTube) blocks playback.",
+    toast_updated_prefix: "Rostfunk updated to v",
+    toast_updated_suffix: "",
 
     status_ready: "Status: Ready",
     status_connected: "Status: Connected",
