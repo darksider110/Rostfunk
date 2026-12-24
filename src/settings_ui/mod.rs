@@ -724,6 +724,8 @@ fn process_pending_open_ui(request: Option<OpenRequest>) {
     }
 }
 
+// Retained for API compatibility; callers should use `open_settings_dialog`.
+#[allow(dead_code)]
 pub fn show_settings_dialog<F>(
     owner: HWND,
     current: &Settings,
@@ -858,6 +860,160 @@ where
             }
         }
     }
+}
+
+pub fn open_settings_dialog<F, C>(
+    owner: HWND,
+    current: &Settings,
+    initial_update: Option<UpdateInfo>,
+    initial_staged: Option<StagedUpdate>,
+    mut on_change: F,
+    on_close: C,
+) -> bool
+where
+    F: FnMut(&Settings) + Send + 'static,
+    C: FnOnce(bool) + Send + 'static,
+{
+    let _ = owner;
+    let language = current.resolved_language();
+    let strings = Strings::for_language(language);
+    let mut audio_device_ids = vec![String::new()];
+    let mut audio_device_labels = vec![strings.audio_output_default.to_string()];
+    for device in crate::audio::list_output_devices() {
+        audio_device_ids.push(device.id);
+        audio_device_labels.push(device.name);
+    }
+    let saved_audio_device = current.audio_output_device.trim().to_string();
+    let audio_index = if saved_audio_device.is_empty() {
+        0
+    } else if let Some(index) = audio_device_ids.iter().position(|id| id == &saved_audio_device) {
+        index
+    } else {
+        audio_device_ids.push(saved_audio_device);
+        audio_device_labels.push(strings.audio_output_unavailable.to_string());
+        audio_device_ids.len() - 1
+    };
+    let autostart = crate::tray::is_autostart_enabled();
+    let generation = NEXT_UI_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
+
+    let mut focus_hwnd = 0isize;
+    let mut need_schedule = false;
+    let mut open_new = false;
+    {
+        let mut slot = UI_SLOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        logging::info(format!(
+            "Settings open request (non-blocking): generation={generation} visible={} pending={:?} scheduled={} hwnd=0x{:x}",
+            slot.visible,
+            slot.pending,
+            slot.scheduled,
+            slot.hwnd as usize
+        ));
+        if slot.visible {
+            if slot.pending == PendingAction::None {
+                slot.pending = PendingAction::Focus;
+            }
+            focus_hwnd = slot.hwnd;
+            if !slot.scheduled {
+                slot.scheduled = true;
+                need_schedule = true;
+            }
+        } else if slot.pending == PendingAction::Open && slot.pending_request.is_some() {
+            logging::debug(format!(
+                "Settings open request coalesced with pending open: generation={generation}"
+            ));
+            return false;
+        } else {
+            let request = OpenRequest {
+                generation,
+                settings: current.clone(),
+                language,
+                audio_device_ids,
+                audio_device_labels,
+                audio_index,
+                autostart,
+                initial_update,
+                initial_staged,
+                events: event_tx,
+            };
+            slot.pending = PendingAction::Open;
+            slot.pending_request = Some(request);
+            if !slot.scheduled {
+                slot.scheduled = true;
+                need_schedule = true;
+            }
+            open_new = true;
+        }
+    }
+
+    if !open_new {
+        if focus_hwnd == 0 {
+            if let Some(hwnd) = find_settings_hwnd() {
+                focus_hwnd = hwnd.0 as isize;
+                update_slot_hwnd(focus_hwnd);
+            }
+        }
+        if focus_hwnd != 0 {
+            bring_to_front(hwnd_from_isize(focus_hwnd));
+        } else {
+            logging::debug("Settings focus requested but no live HWND was found yet");
+        }
+        if need_schedule && !schedule_drain_invoke() {
+            logging::debug("Settings focus dispatch skipped: Slint event loop unavailable");
+        }
+        return true;
+    }
+
+    let spawned = match ensure_ui_thread() {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            logging::error(format!(
+                "Settings UI thread unavailable: generation={generation}: {error}"
+            ));
+            fail_pending_open("Settings UI thread unavailable");
+            return false;
+        }
+    };
+
+    let pump = thread::Builder::new()
+        .name("rostfunk-settings-session".to_owned())
+        .spawn(move || loop {
+            match event_rx.recv() {
+                Ok(UiEvent::Changed(settings)) => on_change(&settings),
+                Ok(UiEvent::Close { install_finished }) => {
+                    logging::info(format!(
+                        "Settings session closed: generation={generation} install_finished={install_finished}"
+                    ));
+                    on_close(install_finished);
+                    return;
+                }
+                Err(_) => {
+                    logging::error(format!(
+                        "Settings UI event channel closed unexpectedly: generation={generation}"
+                    ));
+                    on_close(false);
+                    return;
+                }
+            }
+        });
+    if let Err(error) = pump {
+        logging::error(format!(
+            "Settings session pump spawn failed: generation={generation}: {error}"
+        ));
+        fail_pending_open("Settings session pump spawn failed");
+        return false;
+    }
+
+    if !spawned && need_schedule && !schedule_drain_invoke() {
+        logging::error(format!(
+            "Settings UI open dispatch failed: generation={generation}"
+        ));
+        fail_pending_open("Settings UI open dispatch failed");
+        return false;
+    }
+    true
 }
 
 fn run_ui_thread() {

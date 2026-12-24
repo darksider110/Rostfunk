@@ -306,7 +306,7 @@ fn spawn_tray_action_thread(
     let _ = thread::Builder::new()
         .name("rostfunk-tray".to_owned())
         .spawn(move || {
-            let mut settings = settings;
+            let settings_state = Arc::new(Mutex::new(settings));
             while let Ok(action) = actions.recv() {
                 match action {
                     TrayAction::Disconnect => {
@@ -315,41 +315,10 @@ fn spawn_tray_action_thread(
                         tray.set_status(TrayStatus::Ready);
                     }
                     TrayAction::OpenSettings => {
-                        let current = settings.clone();
-                        let mut on_change = |updated: &config::Settings| {
-                            if let Err(error) = updated.save() {
-                                let strings =
-                                    Strings::for_language(updated.resolved_language());
-                                let text = strings.save_error(&error.to_string());
-                                let _ = message_box(
-                                    window.hwnd(),
-                                    strings.main_settings_title,
-                                    &text,
-                                    MB_OK | MB_ICONWARNING,
-                                );
-                            }
-                            logging::set_level(logging::LogLevel::parse(&updated.log_level));
-                            tray.set_language(updated.resolved_language());
-                            window.set_stream_window_behavior(
-                                updated.focus_on_connect,
-                                updated.start_maximized,
-                            );
-                            if updated.audio_output_device != settings.audio_output_device {
-                                audio::set_output_device(Some(updated.audio_output_device.clone()));
-                            }
-                            let old_device_name = settings.device_name.clone();
-                            let new_device_name = updated.device_name.clone();
-                            settings = updated.clone();
-                            if new_device_name != old_device_name {
-                                *device_name
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    new_device_name;
-                                let _ = commands.send(AirPlayCommand::Disconnect);
-                                let _ = window.send_event(WindowEvent::StreamStopped);
-                                tray.set_status(TrayStatus::Ready);
-                            }
-                        };
+                        let current = settings_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
                         let initial_update = available_update
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -358,16 +327,79 @@ fn spawn_tray_action_thread(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
-                        if settings_ui::show_settings_dialog(
+                        let change_settings = Arc::clone(&settings_state);
+                        let change_window = window.clone();
+                        let change_tray = tray.clone();
+                        let change_commands = commands.clone();
+                        let change_device_name = Arc::clone(&device_name);
+                        let on_change = move |updated: &config::Settings| {
+                            if let Err(error) = updated.save() {
+                                let strings =
+                                    Strings::for_language(updated.resolved_language());
+                                let text = strings.save_error(&error.to_string());
+                                let _ = message_box(
+                                    change_window.hwnd(),
+                                    strings.main_settings_title,
+                                    &text,
+                                    MB_OK | MB_ICONWARNING,
+                                );
+                            }
+                            logging::set_level(logging::LogLevel::parse(&updated.log_level));
+                            change_tray.set_language(updated.resolved_language());
+                            change_window.set_stream_window_behavior(
+                                updated.focus_on_connect,
+                                updated.start_maximized,
+                            );
+                            let old_device_name;
+                            let new_device_name = updated.device_name.clone();
+                            {
+                                let mut settings = change_settings
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if updated.audio_output_device != settings.audio_output_device {
+                                    audio::set_output_device(Some(
+                                        updated.audio_output_device.clone(),
+                                    ));
+                                }
+                                old_device_name = settings.device_name.clone();
+                                *settings = updated.clone();
+                            }
+                            if new_device_name != old_device_name {
+                                *change_device_name
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    new_device_name;
+                                let _ = change_commands.send(AirPlayCommand::Disconnect);
+                                let _ = change_window.send_event(WindowEvent::StreamStopped);
+                                change_tray.set_status(TrayStatus::Ready);
+                            }
+                        };
+                        let close_window = window.clone();
+                        let close_commands = commands.clone();
+                        let on_close = move |install_finished: bool| {
+                            logging::info(format!(
+                                "Tray settings close outcome: install_finished={install_finished}"
+                            ));
+                            if install_finished {
+                                let _ = close_commands.send(AirPlayCommand::Quit);
+                                let _ = close_window.send_event(WindowEvent::Quit);
+                            }
+                        };
+                        logging::info(
+                            "Tray action OpenSettings: dispatching non-blocking settings open",
+                        );
+                        let accepted = settings_ui::open_settings_dialog(
                             window.hwnd(),
                             &current,
                             initial_update,
                             initial_staged,
-                            &mut on_change,
-                        ) {
-                            let _ = commands.send(AirPlayCommand::Quit);
-                            let _ = window.send_event(WindowEvent::Quit);
-                            break;
+                            on_change,
+                            on_close,
+                        );
+                        if !accepted {
+                            logging::debug(
+                                "Tray action OpenSettings: request coalesced or rejected",
+                            );
                         }
                     }
                     TrayAction::InstallUpdate => {
