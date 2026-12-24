@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::thread;
 use std::time::Duration;
 
+use crate::logging;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RELEASES_URL: &str = "https://api.github.com/repos/darksider110/Rostfunk/releases/latest";
 const PRERELEASE_RELEASES_URL: &str =
@@ -572,6 +574,10 @@ fn fetch_asset_text(url: &str, token: Option<&str>) -> Option<String> {
     args.push(url.to_string());
     let output = run_curl(&args, token)?;
     if !output.status.success() {
+        let detail = summarize_stderr(&String::from_utf8_lossy(&output.stderr));
+        logging::warn(format!(
+            "fetch_asset_text: curl.exe failed for {url} ({detail})"
+        ));
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
@@ -581,12 +587,32 @@ fn release_to_update(root: &Json, token: Option<&str>) -> Option<UpdateInfo> {
     let tag = root.get("tag_name").and_then(Json::as_str)?;
     let version = trim_version_prefix(tag).to_string();
     if !is_newer(&version, env!("CARGO_PKG_VERSION")) {
+        logging::debug(format!(
+            "release_to_update: release {version} is not newer than {}",
+            env!("CARGO_PKG_VERSION")
+        ));
         return None;
     }
-    let assets = root.get("assets").and_then(Json::as_arr)?;
-    let asset = find_asset(assets, "rostfunk.exe")?;
-    let download_url = asset_url(asset, token)?;
+    let Some(assets) = root.get("assets").and_then(Json::as_arr) else {
+        logging::warn(format!("release_to_update: release {version} has no assets"));
+        return None;
+    };
+    let Some(asset) = find_asset(assets, "rostfunk.exe") else {
+        logging::warn(format!(
+            "release_to_update: release {version} has no rostfunk.exe asset"
+        ));
+        return None;
+    };
+    let Some(download_url) = asset_url(asset, token) else {
+        logging::warn(format!(
+            "release_to_update: release {version} asset has no download URL"
+        ));
+        return None;
+    };
     if download_url.is_empty() {
+        logging::warn(format!(
+            "release_to_update: release {version} asset download URL is empty"
+        ));
         return None;
     }
     let size = asset.get("size").and_then(Json::as_u64);
@@ -595,6 +621,11 @@ fn release_to_update(root: &Json, token: Option<&str>) -> Option<UpdateInfo> {
         .filter(|url| !url.is_empty())
         .and_then(|url| fetch_asset_text(url, token))
         .and_then(|text: String| parse_sha256sums(text.as_str()));
+    if sha256.is_none() {
+        logging::warn(format!(
+            "release_to_update: no SHA256 checksum available for {version}"
+        ));
+    }
     Some(UpdateInfo {
         version,
         download_url: download_url.to_string(),
@@ -636,19 +667,30 @@ fn request_releases(url: &str, token: Option<&str>) -> Option<(String, String)> 
 pub fn check_for_update(channel: &str) -> Result<Option<UpdateInfo>, String> {
     let token = github_token();
     let prerelease = channel.trim().eq_ignore_ascii_case("prerelease");
+    logging::info(format!(
+        "Update check started (channel={}, token={})",
+        if prerelease { "prerelease" } else { "stable" },
+        token.is_some()
+    ));
 
     if prerelease {
         let Some((body, status)) = request_releases(PRERELEASE_RELEASES_URL, token.as_deref())
         else {
+            logging::warn("Update check failed: prerelease request failed");
             return Ok(None);
         };
         if status != "200" {
+            logging::warn(format!(
+                "Update check failed: prerelease request returned HTTP {status}"
+            ));
             return Ok(None);
         }
         let Some(root) = Parser::new(&body).parse_document() else {
+            logging::warn("Update check failed: could not parse prerelease response");
             return Ok(None);
         };
         let Some(releases) = root.as_arr() else {
+            logging::warn("Update check failed: prerelease response is not an array");
             return Ok(None);
         };
         let mut best: Option<(SemVer, UpdateInfo)> = None;
@@ -660,6 +702,10 @@ pub fn check_for_update(channel: &str) -> Result<Option<UpdateInfo>, String> {
                 continue;
             };
             let Some(parsed) = parse_semver(&info.version) else {
+                logging::warn(format!(
+                    "Update check: ignoring release with invalid version {}",
+                    info.version
+                ));
                 continue;
             };
             if best
@@ -669,16 +715,28 @@ pub fn check_for_update(channel: &str) -> Result<Option<UpdateInfo>, String> {
                 best = Some((parsed, info));
             }
         }
+        match &best {
+            Some((_, info)) => logging::info(format!(
+                "Update check selected version {}",
+                info.version
+            )),
+            None => logging::info("Update check: no newer prerelease available"),
+        }
         return Ok(best.map(|(_, info)| info));
     }
 
     let Some((body, status)) = request_releases(RELEASES_URL, token.as_deref()) else {
+        logging::warn("Update check failed: stable request failed");
         return Ok(None);
     };
     if status != "200" {
+        logging::warn(format!(
+            "Update check failed: stable request returned HTTP {status}"
+        ));
         return Ok(None);
     }
     let Some(root) = Parser::new(&body).parse_document() else {
+        logging::warn("Update check failed: could not parse release response");
         return Ok(None);
     };
     if root
@@ -686,9 +744,15 @@ pub fn check_for_update(channel: &str) -> Result<Option<UpdateInfo>, String> {
         .and_then(Json::as_bool)
         .unwrap_or(false)
     {
+        logging::info("Update check: latest release is a prerelease, skipping");
         return Ok(None);
     }
-    Ok(release_to_update(&root, token.as_deref()))
+    let result = release_to_update(&root, token.as_deref());
+    match &result {
+        Some(info) => logging::info(format!("Update check selected version {}", info.version)),
+        None => logging::info("Update check: no newer stable release available"),
+    }
+    Ok(result)
 }
 
 fn sanitize_version(version: &str) -> String {
@@ -732,30 +796,82 @@ fn remove_quietly(path: &PathBuf) {
     let _ = fs::remove_file(path);
 }
 
-fn verify_sha256(path: &PathBuf) -> Result<String, String> {
-    let mut cmd = Command::new("certutil.exe");
-    cmd.args(["-hashfile"]);
-    cmd.arg(path);
-    cmd.arg("SHA256");
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    cmd.creation_flags(CREATE_NO_WINDOW);
+fn summarize_stderr(text: &str) -> String {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let cleaned: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > 120 {
+        collapsed.chars().take(120).collect()
+    } else {
+        collapsed
+    }
+}
 
-    let output = cmd
-        .output()
-        .map_err(|_| "failed to launch certutil.exe".to_string())?;
-    if !output.status.success() {
-        return Err("certutil.exe failed while computing SHA256".to_string());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let line = line.trim();
-        if line.len() == 64 && line.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Ok(line.to_ascii_lowercase());
+fn verify_sha256(path: &PathBuf) -> Result<String, String> {
+    const CERTUTIL_ATTEMPTS: u32 = 3;
+    const CERTUTIL_RETRY_DELAY_MS: u64 = 300;
+    let mut last_error = String::new();
+    for attempt in 1..=CERTUTIL_ATTEMPTS {
+        if attempt > 1 {
+            thread::sleep(Duration::from_millis(CERTUTIL_RETRY_DELAY_MS));
+            logging::warn(format!(
+                "certutil.exe retry {}/{} for {}",
+                attempt,
+                CERTUTIL_ATTEMPTS,
+                path.display()
+            ));
         }
+        let mut cmd = Command::new("certutil.exe");
+        cmd.args(["-hashfile"]);
+        cmd.arg(path);
+        cmd.arg("SHA256");
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let output = match cmd.output() {
+            Ok(output) => output,
+            Err(error) => {
+                logging::error(format!("certutil.exe could not be launched: {error}"));
+                return Err("failed to launch certutil.exe".to_string());
+            }
+        };
+        if !output.status.success() {
+            let detail = summarize_stderr(&String::from_utf8_lossy(&output.stderr));
+            logging::warn(format!(
+                "certutil.exe failed (attempt {}/{}, exit={:?}): {}",
+                attempt,
+                CERTUTIL_ATTEMPTS,
+                output.status.code(),
+                detail
+            ));
+            last_error = if detail.is_empty() {
+                "certutil.exe failed while computing SHA256".to_string()
+            } else {
+                format!("certutil.exe failed while computing SHA256 ({detail})")
+            };
+            continue;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.len() == 64 && line.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Ok(line.to_ascii_lowercase());
+            }
+        }
+        logging::error("certutil.exe output did not contain a SHA256 hash");
+        return Err("failed to parse SHA256 from certutil.exe output".to_string());
     }
-    Err("failed to parse SHA256 from certutil.exe output".to_string())
+    logging::error(format!("certutil.exe failed after retries: {last_error}"));
+    Err(last_error)
 }
 
 fn temp_update_path(version: &str, pid: u32, attempt_id: u64) -> PathBuf {
@@ -780,6 +896,20 @@ enum DownloadAttemptError {
 fn download_and_verify_once<F: FnMut(UpdateProgress)>(
     info: &UpdateInfo,
     new_exe: &PathBuf,
+    token: Option<&str>,
+    on_progress: &mut F,
+) -> Result<(), DownloadAttemptError> {
+    let stderr_path = new_exe.with_extension("stderr");
+    remove_quietly(&stderr_path);
+    let result = download_and_verify_inner(info, new_exe, &stderr_path, token, on_progress);
+    remove_quietly(&stderr_path);
+    result
+}
+
+fn download_and_verify_inner<F: FnMut(UpdateProgress)>(
+    info: &UpdateInfo,
+    new_exe: &PathBuf,
+    stderr_path: &PathBuf,
     token: Option<&str>,
     on_progress: &mut F,
 ) -> Result<(), DownloadAttemptError> {
@@ -819,17 +949,23 @@ fn download_and_verify_once<F: FnMut(UpdateProgress)>(
         Stdio::null()
     });
     cmd.stdout(Stdio::null());
-    cmd.stderr(Stdio::null());
+    let stderr_file = File::create(stderr_path).map_err(|error| {
+        logging::error(format!("Could not create curl stderr file: {error}"));
+        DownloadAttemptError::Retryable("failed to prepare update download".to_string())
+    })?;
+    cmd.stderr(Stdio::from(stderr_file));
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| DownloadAttemptError::Retryable("failed to launch curl.exe".to_string()))?;
+    let mut child = cmd.spawn().map_err(|error| {
+        logging::warn(format!("curl.exe could not be launched: {error}"));
+        DownloadAttemptError::Retryable("failed to launch curl.exe".to_string())
+    })?;
     if let Some(token) = token {
         if let Some(mut stdin) = child.stdin.take() {
             if stdin.write_all(curl_config(token).as_bytes()).is_err() {
                 let _ = child.kill();
                 let _ = child.wait();
+                logging::warn("Failed to authenticate update download (curl stdin write failed)");
                 return Err(DownloadAttemptError::Retryable(
                     "failed to authenticate update download".to_string(),
                 ));
@@ -848,9 +984,10 @@ fn download_and_verify_once<F: FnMut(UpdateProgress)>(
                 });
                 thread::sleep(Duration::from_millis(100));
             }
-            Err(_) => {
+            Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                logging::warn(format!("Waiting for curl.exe failed: {error}"));
                 return Err(DownloadAttemptError::Retryable(
                     "failed while downloading update".to_string(),
                 ));
@@ -858,9 +995,21 @@ fn download_and_verify_once<F: FnMut(UpdateProgress)>(
         }
     };
     if !status.success() {
-        return Err(DownloadAttemptError::Retryable(
-            "failed to download update".to_string(),
+        let detail = fs::read(stderr_path)
+            .map(|bytes| summarize_stderr(&String::from_utf8_lossy(&bytes)))
+            .unwrap_or_default();
+        logging::warn(format!(
+            "curl.exe failed (exit={:?}, url={}): {}",
+            status.code(),
+            info.download_url,
+            if detail.is_empty() { "no stderr output" } else { detail.as_str() }
         ));
+        let message = if detail.is_empty() {
+            "failed to download update".to_string()
+        } else {
+            format!("failed to download update ({detail})")
+        };
+        return Err(DownloadAttemptError::Retryable(message));
     }
 
     let downloaded = fs::metadata(new_exe).map(|m| m.len()).unwrap_or(0);
@@ -871,14 +1020,21 @@ fn download_and_verify_once<F: FnMut(UpdateProgress)>(
     on_progress(UpdateProgress::Verifying);
 
     let metadata = fs::metadata(new_exe).map_err(|_| {
+        logging::warn("Downloaded update file not found after curl.exe exited");
         DownloadAttemptError::Retryable("downloaded update not found".to_string())
     })?;
     if !verify_download_size(metadata.len(), info.size) {
+        logging::warn(format!(
+            "Downloaded update size mismatch: got {}, expected {:?}",
+            metadata.len(),
+            info.size
+        ));
         return Err(DownloadAttemptError::Retryable(
             "downloaded update size mismatch".to_string(),
         ));
     }
     if metadata.len() < 2 {
+        logging::warn("Downloaded update file is empty");
         return Err(DownloadAttemptError::Retryable(
             "downloaded update is empty".to_string(),
         ));
@@ -886,10 +1042,12 @@ fn download_and_verify_once<F: FnMut(UpdateProgress)>(
     let mut header = [0u8; 2];
     File::open(new_exe)
         .and_then(|mut file| file.read_exact(&mut header))
-        .map_err(|_| {
+        .map_err(|error| {
+            logging::warn(format!("Could not read downloaded update header: {error}"));
             DownloadAttemptError::Retryable("failed to read downloaded update".to_string())
         })?;
     if &header != b"MZ" {
+        logging::warn("Downloaded update is not a valid PE executable (missing MZ header)");
         return Err(DownloadAttemptError::Retryable(
             "downloaded update is not a valid executable".to_string(),
         ));
@@ -898,13 +1056,23 @@ fn download_and_verify_once<F: FnMut(UpdateProgress)>(
     if let Some(expected) = info.sha256.as_deref() {
         match verify_sha256(new_exe) {
             Ok(actual) if actual.eq_ignore_ascii_case(expected.trim()) => {}
-            Ok(_) => {
+            Ok(actual) => {
+                logging::error(format!(
+                    "Downloaded update SHA256 mismatch: expected {}, got {}",
+                    expected.trim(),
+                    actual
+                ));
                 return Err(DownloadAttemptError::Fatal(
                     "downloaded update failed SHA256 verification".to_string(),
                 ));
             }
-            Err(error) => return Err(DownloadAttemptError::Retryable(error)),
+            Err(error) => {
+                logging::warn(format!("SHA256 verification error: {error}"));
+                return Err(DownloadAttemptError::Retryable(error));
+            }
         }
+    } else {
+        logging::warn("No SHA256 checksum available; skipping verification");
     }
 
     Ok(())
@@ -927,41 +1095,65 @@ pub fn download_and_verify_update<F: FnMut(UpdateProgress)>(
         let attempt_id = NEXT_TEMP_ID.fetch_add(1, AtomicOrdering::Relaxed);
         let new_exe = temp_update_path(&info.version, std::process::id(), attempt_id);
         remove_quietly(&new_exe);
+        logging::info(format!(
+            "Update download attempt {}/{} for version {}",
+            attempt + 1,
+            DOWNLOAD_ATTEMPTS,
+            info.version
+        ));
         on_progress(UpdateProgress::Downloading {
             downloaded: 0,
             total: info.size,
         });
         match download_and_verify_once(info, &new_exe, token.as_deref(), &mut on_progress) {
             Ok(()) => {
+                logging::info(format!(
+                    "Update {} downloaded and verified",
+                    info.version
+                ));
                 return Ok(StagedUpdate {
                     version: info.version.clone(),
                     exe_path: new_exe,
                 });
             }
             Err(DownloadAttemptError::Fatal(error)) => {
+                logging::error(format!("Update download failed permanently: {error}"));
                 remove_quietly(&new_exe);
                 return Err(error);
             }
             Err(DownloadAttemptError::Retryable(error)) => {
+                logging::warn(format!(
+                    "Update download attempt {}/{} failed: {error}",
+                    attempt + 1,
+                    DOWNLOAD_ATTEMPTS
+                ));
                 remove_quietly(&new_exe);
                 last_error = error;
             }
         }
     }
+    logging::error(format!("Update download failed after retries: {last_error}"));
     Err(last_error)
 }
 
 pub fn schedule_replace(staged: &StagedUpdate) -> Result<(), String> {
+    logging::info(format!("Scheduling update replacement for version {}", staged.version));
     if !staged.exe_path.is_file() {
+        logging::error(format!(
+            "Staged update executable missing: {}",
+            staged.exe_path.display()
+        ));
         return Err("downloaded update not found".to_string());
     }
     let temp_dir = std::env::temp_dir();
     let script_path = temp_dir.join("rostfunk-apply-update.ps1");
-    fs::write(&script_path, updater_script()).map_err(|_| {
+    fs::write(&script_path, updater_script()).map_err(|error| {
+        logging::error(format!("Could not write updater script: {error}"));
         "failed to write updater script".to_string()
     })?;
 
-    let current_exe = std::env::current_exe().map_err(|_| {
+    let current_exe = std::env::current_exe().map_err(|error| {
+        logging::error(format!("Could not resolve current executable: {error}"));
         remove_quietly(&script_path);
         "failed to resolve current executable".to_string()
     })?;
@@ -988,10 +1180,12 @@ pub fn schedule_replace(staged: &StagedUpdate) -> Result<(), String> {
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
     cmd.creation_flags(CREATE_NO_WINDOW);
-    if cmd.spawn().is_err() {
+    if let Err(error) = cmd.spawn() {
+        logging::error(format!("Could not launch updater script: {error}"));
         remove_quietly(&script_path);
         return Err("failed to launch updater script".to_string());
     }
+    logging::debug("Updater script launched");
     Ok(())
 }
 
@@ -1094,6 +1288,22 @@ mod tests {
         assert!(!verify_download_size(124, Some(123)));
         assert!(verify_download_size(123, None));
         assert!(verify_download_size(0, Some(0)));
+    }
+
+    #[test]
+    fn stderr_summary_is_single_line_and_truncated() {
+        assert_eq!(summarize_stderr(""), "");
+        assert_eq!(summarize_stderr("  \r\n\t \n"), "");
+        assert_eq!(
+            summarize_stderr("\n  curl: (22) The requested URL returned error: 404  \nsecond line"),
+            "curl: (22) The requested URL returned error: 404"
+        );
+        assert_eq!(
+            summarize_stderr("error\u{1b}[31m: bad\tthing\r\nmore"),
+            "error [31m: bad thing"
+        );
+        let long = "x".repeat(200);
+        assert_eq!(summarize_stderr(&long).chars().count(), 120);
     }
 }
 

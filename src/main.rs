@@ -3,6 +3,7 @@
 mod audio;
 mod config;
 mod i18n;
+mod logging;
 mod settings_ui;
 mod tray;
 mod updater;
@@ -50,6 +51,14 @@ fn log(message: impl AsRef<str>) {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = config::Settings::load();
+    logging::set_level(logging::LogLevel::parse(&settings.log_level));
+    logging::info(format!(
+        "Startup: version={} channel={} log_level={} log_file={}",
+        env!("CARGO_PKG_VERSION"),
+        settings.update_channel,
+        logging::level().as_str(),
+        logging::log_file_path().display()
+    ));
     audio::set_output_device(Some(settings.audio_output_device.clone()));
     let device_name = Arc::new(Mutex::new(settings.device_name.clone()));
     let window = Window::create()?;
@@ -187,7 +196,11 @@ fn spawn_startup_update_check(
     staged_update: Arc<Mutex<Option<StagedUpdate>>>,
     settings: config::Settings,
 ) {
-    if !settings.auto_check_updates {
+    if cfg!(debug_assertions) {
+        logging::info("skipping automatic startup update check in debug build");
+        return;
+    }
+    if !(settings.auto_check_updates || settings.auto_install_updates) {
         return;
     }
     let update_channel = settings.update_channel.clone();
@@ -196,24 +209,47 @@ fn spawn_startup_update_check(
         .name("rostfunk-update-startup".to_owned())
         .spawn(move || {
             thread::sleep(Duration::from_secs(2));
-            let Ok(Some(info)) = updater::check_for_update(&update_channel) else {
+            logging::info("Startup update check: checking for updates");
+            let checked = updater::check_for_update(&update_channel);
+            match &checked {
+                Ok(Some(info)) => logging::info(format!(
+                    "Startup update check: update available (version={})",
+                    info.version
+                )),
+                Ok(None) => logging::info("Startup update check: no update available"),
+                Err(error) => logging::warn(format!("Startup update check failed: {error}")),
+            }
+            let Ok(Some(info)) = checked else {
                 return;
             };
             if !auto_install {
+                logging::info("Startup update: auto-install disabled, notifying user");
                 store_update(&tray, &available_update, info);
                 return;
             }
+            logging::info(format!(
+                "Startup update: downloading version {}",
+                info.version
+            ));
             match updater::download_and_verify_update(&info, |_| {}) {
                 Ok(staged) => {
+                    logging::info(format!(
+                        "Startup update: download and verification succeeded (version={})",
+                        staged.version
+                    ));
                     *staged_update
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(staged.clone());
                     match updater::schedule_replace(&staged) {
                         Ok(()) => {
+                            logging::info("Startup update: replacement scheduled, quitting");
                             let _ = commands.send(AirPlayCommand::Quit);
                             let _ = window.send_event(WindowEvent::Quit);
                         }
                         Err(error) => {
+                            logging::error(format!(
+                                "Startup update: could not schedule replacement: {error}"
+                            ));
                             eprintln!(
                                 "[Rostfunk] Update konnte nicht installiert werden: {error}"
                             );
@@ -227,6 +263,9 @@ fn spawn_startup_update_check(
                     }
                 }
                 Err(error) => {
+                    logging::error(format!(
+                        "Startup update: download failed: {error}"
+                    ));
                     eprintln!("[Rostfunk] Update konnte nicht geladen werden: {error}");
                     store_update(&tray, &available_update, info);
                     let strings = Strings::for_language(tray.language());
@@ -289,6 +328,7 @@ fn spawn_tray_action_thread(
                                     MB_OK | MB_ICONWARNING,
                                 );
                             }
+                            logging::set_level(logging::LogLevel::parse(&updated.log_level));
                             tray.set_language(updated.resolved_language());
                             window.set_stream_window_behavior(
                                 updated.focus_on_connect,
@@ -336,13 +376,23 @@ fn spawn_tray_action_thread(
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
                         if let Some(staged) = staged {
+                            logging::info(format!(
+                                "Tray install update: scheduling replacement for version {}",
+                                staged.version
+                            ));
                             match updater::schedule_replace(&staged) {
                                 Ok(()) => {
+                                    logging::info(
+                                        "Tray install update: replacement scheduled, quitting",
+                                    );
                                     let _ = commands.send(AirPlayCommand::Quit);
                                     let _ = window.send_event(WindowEvent::Quit);
                                     break;
                                 }
                                 Err(error) => {
+                                    logging::error(format!(
+                                        "Tray install update: could not schedule replacement: {error}"
+                                    ));
                                     eprintln!(
                                         "[Rostfunk] Update konnte nicht installiert werden: {error}"
                                     );
@@ -366,8 +416,16 @@ fn spawn_tray_action_thread(
                                 let _ = thread::Builder::new()
                                     .name("rostfunk-update-install".to_owned())
                                     .spawn(move || {
+                                        logging::info(format!(
+                                            "Tray install update: downloading version {}",
+                                            info.version
+                                        ));
                                         match updater::download_and_verify_update(&info, |_| {}) {
                                             Ok(staged) => {
+                                                logging::info(format!(
+                                                    "Tray install update: download succeeded (version={})",
+                                                    staged.version
+                                                ));
                                                 *staged_update
                                                     .lock()
                                                     .unwrap_or_else(
@@ -375,12 +433,18 @@ fn spawn_tray_action_thread(
                                                     ) = Some(staged.clone());
                                                 match updater::schedule_replace(&staged) {
                                                     Ok(()) => {
+                                                        logging::info(
+                                                            "Tray install update: replacement scheduled, quitting",
+                                                        );
                                                         let _ =
                                                             commands.send(AirPlayCommand::Quit);
                                                         let _ = window
                                                             .send_event(WindowEvent::Quit);
                                                     }
                                                     Err(error) => {
+                                                        logging::error(format!(
+                                                            "Tray install update: could not schedule replacement: {error}"
+                                                        ));
                                                         eprintln!(
                                                             "[Rostfunk] Update konnte nicht installiert werden: {error}"
                                                         );
@@ -395,6 +459,9 @@ fn spawn_tray_action_thread(
                                                 }
                                             }
                                             Err(error) => {
+                                                logging::error(format!(
+                                                    "Tray install update: download failed: {error}"
+                                                ));
                                                 eprintln!(
                                                     "[Rostfunk] Update konnte nicht geladen werden: {error}"
                                                 );
@@ -563,6 +630,12 @@ impl Renderer for AirPlayRenderer {
             config.height
         );
 
+        logging::info(format!(
+            "AirPlay stream opened: video codec={} width={:?} height={:?}",
+            config.codec.name(),
+            config.width,
+            config.height
+        ));
         let _ = self.window.send_event(WindowEvent::StreamStarted);
         eprintln!("[Rostfunk] WindowEvent::StreamStarted gesendet");
         self.active_session.store(true, Ordering::SeqCst);
@@ -657,6 +730,12 @@ impl VideoStreamBridge {
             self.frames.load(Ordering::SeqCst)
         );
         let elapsed = self.started_at.elapsed();
+        logging::info(format!(
+            "AirPlay stream closed after {} ms ({} frames, user_disconnect={})",
+            elapsed.as_millis(),
+            self.frames.load(Ordering::SeqCst),
+            self.user_disconnect.load(Ordering::SeqCst)
+        ));
         if !self.user_disconnect.load(Ordering::SeqCst) {
             let strings = Strings::for_language(self.tray.language());
             eprintln!(

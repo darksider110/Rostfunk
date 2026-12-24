@@ -8,10 +8,9 @@ use crate::i18n::Strings;
 
 use super::theme::*;
 use super::{
-    read_text, DialogContext, UpdateUiStatus, ID_AUDIO_COMBO, ID_AUTO_CHECK,
-    ID_AUTO_INSTALL_CHECK, ID_AUTOSTART_CHECK, ID_CHANNEL_COMBO, ID_DONE_BUTTON, ID_FOCUS_CHECK,
-    ID_LANGUAGE_COMBO, ID_MAXIMIZED_CHECK, ID_OPEN_CONFIG_BUTTON, ID_UPDATE_BUTTON,
-    ID_UPDATE_PROGRESS,
+    read_text, DialogContext, UpdateUiStatus, ID_AUDIO_COMBO, ID_AUTOSTART_CHECK,
+    ID_CHANNEL_COMBO, ID_DONE_BUTTON, ID_FOCUS_CHECK, ID_LANGUAGE_COMBO, ID_MAXIMIZED_CHECK,
+    ID_OPEN_CONFIG_BUTTON, ID_UPDATE_BUTTON, ID_UPDATE_MODE_COMBO, ID_UPDATE_PROGRESS,
 };
 
 const COLOR_PROGRESS_TRACK: u32 = 0x003C_312B;
@@ -82,6 +81,12 @@ pub(super) fn draw_combo_closed(ctx: &DialogContext, combo: HWND, hdc: *mut c_vo
         } else {
             ctx.strings().audio_output_default
         }
+    } else if combo == ctx.update_mode_combo {
+        if selection == 1 {
+            ctx.strings().update_mode_auto
+        } else {
+            ctx.strings().update_mode_manual
+        }
     } else if selection == 1 {
         "prerelease"
     } else {
@@ -102,6 +107,10 @@ pub(super) fn draw_combo_closed(ctx: &DialogContext, combo: HWND, hdc: *mut c_vo
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
     );
 
+    draw_combo_chevron(ctx, hdc, &rect);
+}
+
+pub(super) fn draw_combo_chevron(ctx: &DialogContext, hdc: *mut c_void, rect: &RECT) {
     let cx = rect.right - ctx.s(19);
     let cy = (rect.top + rect.bottom) / 2;
     let half_w = ctx.s(4);
@@ -281,6 +290,19 @@ fn draw_combo_item(ctx: &DialogContext, dis: &DrawItemStruct) {
             .get(item as usize)
             .map(String::as_str)
             .unwrap_or(ctx.strings().audio_output_default)
+    } else if dis.hwnd_item == ctx.update_mode_combo {
+        let item = if dis.item_id == u32::MAX {
+            let selection =
+                unsafe { SendMessageW(ctx.update_mode_combo, CB_GETCURSEL, None, None) }.0;
+            if selection >= 0 { selection as u32 } else { 0 }
+        } else {
+            dis.item_id
+        };
+        if item == 1 {
+            ctx.strings().update_mode_auto
+        } else {
+            ctx.strings().update_mode_manual
+        }
     } else if dis.item_id == 1 {
         "prerelease"
     } else if dis.item_id == 0 {
@@ -385,10 +407,10 @@ pub(super) unsafe fn handle_draw_item(ctx: &DialogContext, lparam: LPARAM) {
     match dis.ctl_id as i32 {
         ID_FOCUS_CHECK => draw_checkbox(ctx, dis, ctx.focus_on_connect),
         ID_MAXIMIZED_CHECK => draw_checkbox(ctx, dis, ctx.start_maximized),
-        ID_AUTO_CHECK => draw_checkbox(ctx, dis, ctx.auto_check_updates),
-        ID_AUTO_INSTALL_CHECK => draw_checkbox(ctx, dis, ctx.auto_install_updates),
         ID_AUTOSTART_CHECK => draw_checkbox(ctx, dis, ctx.autostart),
-        ID_CHANNEL_COMBO | ID_LANGUAGE_COMBO | ID_AUDIO_COMBO => draw_combo_item(ctx, dis),
+        ID_CHANNEL_COMBO | ID_LANGUAGE_COMBO | ID_AUDIO_COMBO | ID_UPDATE_MODE_COMBO => {
+            draw_combo_item(ctx, dis)
+        }
         ID_DONE_BUTTON => {
             let hovered = ctx.hovered_button == dis.hwnd_item;
             draw_button(ctx, dis, ButtonKind::Secondary, hovered, ctx.bg_brush)
@@ -424,16 +446,22 @@ if unsafe {
         FillRect(hdc, &client, ctx.bg_brush);
     }
     let card1 = RECT {
-        left: ctx.s(16),
-        top: ctx.s(16),
-        right: ctx.s(464),
-        bottom: ctx.s(243),
+        left: ctx.s(20),
+        top: ctx.s(18),
+        right: ctx.s(476),
+        bottom: ctx.s(258),
     };
     let card2 = RECT {
-        left: ctx.s(16),
-        top: ctx.s(255),
-        right: ctx.s(464),
-        bottom: ctx.s(526),
+        left: ctx.s(20),
+        top: ctx.s(276),
+        right: ctx.s(476),
+        bottom: ctx.s(414),
+    };
+    let card3 = RECT {
+        left: ctx.s(20),
+        top: ctx.s(432),
+        right: ctx.s(476),
+        bottom: ctx.s(610),
     };
     fill_round_rect(
         hdc,
@@ -449,12 +477,19 @@ if unsafe {
         COLOR_CARD,
         COLOR_CARD_BORDER,
     );
+    fill_round_rect(
+        hdc,
+        &card3,
+        ctx.s(10),
+        COLOR_CARD,
+        COLOR_CARD_BORDER,
+    );
 
     let mut header1 = RECT {
-        left: ctx.s(32),
-        top: ctx.s(27),
-        right: ctx.s(448),
-        bottom: ctx.s(43),
+        left: ctx.s(38),
+        top: ctx.s(34),
+        right: ctx.s(458),
+        bottom: ctx.s(50),
     };
     draw_text_font(
         hdc,
@@ -465,24 +500,38 @@ if unsafe {
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
     let mut header2 = RECT {
-        left: ctx.s(32),
-        top: ctx.s(266),
-        right: ctx.s(448),
-        bottom: ctx.s(282),
+        left: ctx.s(38),
+        top: ctx.s(292),
+        right: ctx.s(458),
+        bottom: ctx.s(308),
     };
     draw_text_font(
         hdc,
-        ctx.strings().section_system,
+        ctx.strings().section_general,
         &mut header2,
         COLOR_TEXT_MUTED,
         ctx.header_font,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
+    let mut header3 = RECT {
+        left: ctx.s(38),
+        top: ctx.s(448),
+        right: ctx.s(458),
+        bottom: ctx.s(464),
+    };
+    draw_text_font(
+        hdc,
+        ctx.strings().section_updates,
+        &mut header3,
+        COLOR_TEXT_MUTED,
+        ctx.header_font,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
     let mut version_label = RECT {
-        left: ctx.s(320),
-        top: ctx.s(266),
-        right: ctx.s(448),
-        bottom: ctx.s(282),
+        left: ctx.s(330),
+        top: ctx.s(448),
+        right: ctx.s(458),
+        bottom: ctx.s(464),
     };
     draw_text_font(
         hdc,
@@ -494,10 +543,10 @@ if unsafe {
     );
 
     let mut name_label = RECT {
-        left: ctx.s(32),
-        top: ctx.s(55),
-        right: ctx.s(448),
-        bottom: ctx.s(73),
+        left: ctx.s(38),
+        top: ctx.s(60),
+        right: ctx.s(458),
+        bottom: ctx.s(78),
     };
     draw_text_font(
         hdc,
@@ -508,10 +557,10 @@ if unsafe {
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
     let edit_frame = RECT {
-        left: ctx.s(32),
-        top: ctx.s(75),
-        right: ctx.s(448),
-        bottom: ctx.s(107),
+        left: ctx.s(38),
+        top: ctx.s(80),
+        right: ctx.s(458),
+        bottom: ctx.s(108),
     };
     fill_round_rect(
         hdc,
@@ -521,10 +570,10 @@ if unsafe {
         COLOR_COMBO_BORDER,
     );
     let mut audio_label = RECT {
-        left: ctx.s(32),
-        top: ctx.s(117),
-        right: ctx.s(448),
-        bottom: ctx.s(135),
+        left: ctx.s(38),
+        top: ctx.s(124),
+        right: ctx.s(458),
+        bottom: ctx.s(142),
     };
     draw_text_font(
         hdc,
@@ -534,25 +583,11 @@ if unsafe {
         ctx.font,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
-    let mut channel_label = RECT {
-        left: ctx.s(32),
-        top: ctx.s(292),
-        right: ctx.s(270),
-        bottom: ctx.s(310),
-    };
-    draw_text_font(
-        hdc,
-        ctx.strings().channel_label,
-        &mut channel_label,
-        COLOR_TEXT_SECONDARY,
-        ctx.font,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
     let mut language_label = RECT {
-        left: ctx.s(282),
-        top: ctx.s(292),
-        right: ctx.s(448),
-        bottom: ctx.s(310),
+        left: ctx.s(38),
+        top: ctx.s(318),
+        right: ctx.s(240),
+        bottom: ctx.s(336),
     };
     draw_text_font(
         hdc,
@@ -562,12 +597,54 @@ if unsafe {
         ctx.font,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
+    let mut log_level_label = RECT {
+        left: ctx.s(256),
+        top: ctx.s(318),
+        right: ctx.s(458),
+        bottom: ctx.s(336),
+    };
+    draw_text_font(
+        hdc,
+        ctx.strings().log_level_label,
+        &mut log_level_label,
+        COLOR_TEXT_SECONDARY,
+        ctx.font,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let mut channel_label = RECT {
+        left: ctx.s(38),
+        top: ctx.s(474),
+        right: ctx.s(240),
+        bottom: ctx.s(492),
+    };
+    draw_text_font(
+        hdc,
+        ctx.strings().channel_label,
+        &mut channel_label,
+        COLOR_TEXT_SECONDARY,
+        ctx.font,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    let mut update_mode_label = RECT {
+        left: ctx.s(256),
+        top: ctx.s(474),
+        right: ctx.s(458),
+        bottom: ctx.s(492),
+    };
+    draw_text_font(
+        hdc,
+        ctx.strings().update_mode_label,
+        &mut update_mode_label,
+        COLOR_TEXT_SECONDARY,
+        ctx.font,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
 
     let divider = RECT {
-        left: ctx.s(16),
-        top: ctx.s(542),
-        right: ctx.s(464),
-        bottom: ctx.s(543),
+        left: ctx.s(20),
+        top: ctx.s(628),
+        right: ctx.s(476),
+        bottom: ctx.s(629),
     };
     unsafe {
         let brush = CreateSolidBrush(COLOR_DIVIDER);

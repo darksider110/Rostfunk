@@ -36,7 +36,6 @@ const SETTINGS_CLASS_NAME: &str = "RostfunkSettingsWindowClass";
 pub(crate) const ID_DEVICE_EDIT: i32 = 101;
 pub(crate) const ID_FOCUS_CHECK: i32 = 102;
 pub(crate) const ID_MAXIMIZED_CHECK: i32 = 103;
-pub(crate) const ID_AUTO_CHECK: i32 = 104;
 pub(crate) const ID_CHANNEL_COMBO: i32 = 105;
 pub(crate) const ID_OPEN_CONFIG_BUTTON: i32 = 106;
 pub(crate) const ID_AUTOSTART_CHECK: i32 = 107;
@@ -45,7 +44,10 @@ pub(crate) const ID_LANGUAGE_COMBO: i32 = 109;
 pub(crate) const ID_DONE_BUTTON: i32 = 110;
 pub(crate) const ID_AUDIO_COMBO: i32 = 111;
 pub(crate) const ID_UPDATE_PROGRESS: i32 = 112;
-pub(crate) const ID_AUTO_INSTALL_CHECK: i32 = 113;
+pub(crate) const ID_UPDATE_MODE_COMBO: i32 = 113;
+pub(crate) const ID_LOG_LEVEL_COMBO: i32 = 114;
+const LOG_LEVEL_ITEMS: [&str; 5] = ["off", "error", "warn", "info", "debug"];
+const LOG_LEVEL_DEFAULT_INDEX: usize = 3;
 pub(super) const AUDIO_COMBO_VISIBLE_ROWS: usize = 5;
 
 const WM_APP_UPDATE_RESULT: u32 = WM_APP + 50;
@@ -60,6 +62,7 @@ const SS_OWNERDRAW: u32 = 0x0000_000D;
 
 const TME_LEAVE: u32 = 0x0002;
 const CBN_SELCHANGE: u32 = 1;
+const CB_RESETCONTENT: u32 = 0x014B;
 const CB_GETDROPPEDSTATE: u32 = 0x0157;
 const CB_SETMINVISIBLE: u32 = 0x1701;
 const EN_CHANGE: u32 = 0x0300;
@@ -167,13 +170,15 @@ struct DialogContext {
     edit: HWND,
     focus_check: HWND,
     max_check: HWND,
-    auto_check: HWND,
-    auto_install_check: HWND,
     autostart_check: HWND,
     combo: HWND,
     combo_old_proc: isize,
     language_combo: HWND,
     language_combo_old_proc: isize,
+    log_level_combo: HWND,
+    log_level_combo_old_proc: isize,
+    update_mode_combo: HWND,
+    update_mode_combo_old_proc: isize,
     audio_combo: HWND,
     audio_combo_old_proc: isize,
     audio_device_ids: Vec<String>,
@@ -193,7 +198,6 @@ struct DialogContext {
     status_color: u32,
     focus_on_connect: bool,
     start_maximized: bool,
-    auto_check_updates: bool,
     auto_install_updates: bool,
     autostart: bool,
     device_name: String,
@@ -268,8 +272,8 @@ where
 
     let (font, header_font, check_font) = create_dialog_fonts(dpi);
 
-    let dlg_width = s(496);
-    let dlg_height = s(628);
+    let dlg_width = s(512);
+    let dlg_height = s(720);
     let mut owner_rect = RECT::default();
     let mut pos_x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - dlg_width) / 2;
     let mut pos_y = (unsafe { GetSystemMetrics(SM_CYSCREEN) } - dlg_height) / 2;
@@ -344,9 +348,9 @@ where
         "EDIT",
         "",
         edit_style,
-        s(34),
-        s(77),
-        s(412),
+        s(38),
+        s(80),
+        s(420),
         s(28),
         dlg,
         ID_DEVICE_EDIT,
@@ -367,9 +371,9 @@ where
         "COMBOBOX",
         "",
         combo_style,
-        s(32),
-        s(312),
-        s(220),
+        s(38),
+        s(494),
+        s(202),
         s(170),
         dlg,
         ID_CHANNEL_COMBO,
@@ -395,9 +399,9 @@ where
         "COMBOBOX",
         "",
         combo_style,
-        s(282),
-        s(312),
-        s(166),
+        s(38),
+        s(338),
+        s(202),
         s(170),
         dlg,
         ID_LANGUAGE_COMBO,
@@ -419,13 +423,41 @@ where
         );
     }
 
+    let log_level_combo = create_control(
+        "COMBOBOX",
+        "",
+        combo_style,
+        s(256),
+        s(338),
+        s(202),
+        s(170),
+        dlg,
+        ID_LOG_LEVEL_COMBO,
+        instance,
+        font,
+    );
+    unsafe {
+        SendMessageW(
+            log_level_combo,
+            CB_SETITEMHEIGHT,
+            Some(WPARAM((-1isize) as usize)),
+            Some(LPARAM(s(30) as isize)),
+        );
+        SendMessageW(
+            log_level_combo,
+            CB_SETITEMHEIGHT,
+            Some(WPARAM(0)),
+            Some(LPARAM(s(28) as isize)),
+        );
+    }
+
     let audio_combo = create_control(
         "COMBOBOX",
         "",
         WINDOW_STYLE(combo_style.0 | WS_VSCROLL.0),
-        s(32),
-        s(137),
-        s(416),
+        s(38),
+        s(144),
+        s(420),
         s(30 + 28 * AUDIO_COMBO_VISIBLE_ROWS as i32),
         dlg,
         ID_AUDIO_COMBO,
@@ -457,9 +489,9 @@ where
         "BUTTON",
         strings.focus_check,
         owner_draw_style,
-        s(32),
-        s(177),
-        s(416),
+        s(38),
+        s(190),
+        s(420),
         s(24),
         dlg,
         ID_FOCUS_CHECK,
@@ -470,25 +502,12 @@ where
         "BUTTON",
         strings.maximize_check,
         owner_draw_style,
-        s(32),
-        s(207),
-        s(416),
+        s(38),
+        s(220),
+        s(420),
         s(24),
         dlg,
         ID_MAXIMIZED_CHECK,
-        instance,
-        font,
-    );
-    let auto_check = create_control(
-        "BUTTON",
-        strings.auto_update_check,
-        owner_draw_style,
-        s(32),
-        s(358),
-        s(416),
-        s(24),
-        dlg,
-        ID_AUTO_CHECK,
         instance,
         font,
     );
@@ -496,34 +515,48 @@ where
         "BUTTON",
         strings.autostart_check,
         owner_draw_style,
-        s(32),
-        s(388),
-        s(416),
+        s(38),
+        s(382),
+        s(420),
         s(24),
         dlg,
         ID_AUTOSTART_CHECK,
         instance,
         font,
     );
-    let auto_install_check = create_control(
-        "BUTTON",
-        strings.auto_install_check,
-        owner_draw_style,
-        s(32),
-        s(418),
-        s(416),
-        s(24),
+    let update_mode_combo = create_control(
+        "COMBOBOX",
+        "",
+        combo_style,
+        s(256),
+        s(494),
+        s(202),
+        s(170),
         dlg,
-        ID_AUTO_INSTALL_CHECK,
+        ID_UPDATE_MODE_COMBO,
         instance,
         font,
     );
+    unsafe {
+        SendMessageW(
+            update_mode_combo,
+            CB_SETITEMHEIGHT,
+            Some(WPARAM((-1isize) as usize)),
+            Some(LPARAM(s(30) as isize)),
+        );
+        SendMessageW(
+            update_mode_combo,
+            CB_SETITEMHEIGHT,
+            Some(WPARAM(0)),
+            Some(LPARAM(s(28) as isize)),
+        );
+    }
     let update_button = create_control(
         "BUTTON",
         strings.update_search_button,
         owner_draw_style,
-        s(32),
-        s(452),
+        s(38),
+        s(540),
         s(190),
         s(30),
         dlg,
@@ -535,9 +568,9 @@ where
         "STATIC",
         "",
         status_style,
-        s(232),
-        s(452),
-        s(216),
+        s(238),
+        s(540),
+        s(220),
         s(30),
         dlg,
         0,
@@ -548,9 +581,9 @@ where
         "STATIC",
         "",
         WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | SS_OWNERDRAW),
-        s(32),
-        s(488),
-        s(416),
+        s(38),
+        s(578),
+        s(420),
         s(14),
         dlg,
         ID_UPDATE_PROGRESS,
@@ -561,8 +594,8 @@ where
         "BUTTON",
         strings.open_config_button,
         owner_draw_style,
-        s(16),
-        s(554),
+        s(20),
+        s(642),
         s(150),
         s(28),
         dlg,
@@ -574,8 +607,8 @@ where
         "BUTTON",
         strings.done_button,
         owner_draw_style,
-        s(376),
-        s(554),
+        s(370),
+        s(642),
         s(88),
         s(28),
         dlg,
@@ -643,6 +676,48 @@ where
             language_combo,
             CB_SETCURSEL,
             Some(WPARAM(language_index)),
+            None,
+        );
+
+        let mut log_level_index = LOG_LEVEL_DEFAULT_INDEX;
+        for (index, item) in LOG_LEVEL_ITEMS.iter().enumerate() {
+            let wide_item = wide(item);
+            SendMessageW(
+                log_level_combo,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(wide_item.as_ptr() as isize)),
+            );
+            if current.log_level.trim().eq_ignore_ascii_case(item) {
+                log_level_index = index;
+            }
+        }
+        SendMessageW(
+            log_level_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(log_level_index)),
+            None,
+        );
+
+        let manual = wide(strings.update_mode_manual);
+        let automatic = wide(strings.update_mode_auto);
+        SendMessageW(
+            update_mode_combo,
+            CB_ADDSTRING,
+            None,
+            Some(LPARAM(manual.as_ptr() as isize)),
+        );
+        SendMessageW(
+            update_mode_combo,
+            CB_ADDSTRING,
+            None,
+            Some(LPARAM(automatic.as_ptr() as isize)),
+        );
+        let update_mode_index = if current.auto_install_updates { 1 } else { 0 };
+        SendMessageW(
+            update_mode_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(update_mode_index)),
             None,
         );
     }
@@ -714,13 +789,15 @@ where
         edit,
         focus_check,
         max_check,
-        auto_check,
-        auto_install_check,
         autostart_check,
         combo,
         combo_old_proc: 0,
         language_combo,
         language_combo_old_proc: 0,
+        log_level_combo,
+        log_level_combo_old_proc: 0,
+        update_mode_combo,
+        update_mode_combo_old_proc: 0,
         audio_combo,
         audio_combo_old_proc: 0,
         audio_device_ids,
@@ -740,7 +817,6 @@ where
         status_color: initial_status_color,
         focus_on_connect: current.focus_on_connect,
         start_maximized: current.start_maximized,
-        auto_check_updates: current.auto_check_updates,
         auto_install_updates: current.auto_install_updates,
         autostart,
         device_name: current.device_name.clone(),
@@ -763,6 +839,18 @@ where
         SetWindowLongPtrW(language_combo, GWLP_USERDATA, ctx_ptr as isize);
         ctx.language_combo_old_proc = SetWindowLongPtrW(
             language_combo,
+            GWLP_WNDPROC,
+            combo_subclass_proc as *const () as isize,
+        );
+        SetWindowLongPtrW(log_level_combo, GWLP_USERDATA, ctx_ptr as isize);
+        ctx.log_level_combo_old_proc = SetWindowLongPtrW(
+            log_level_combo,
+            GWLP_WNDPROC,
+            combo_subclass_proc as *const () as isize,
+        );
+        SetWindowLongPtrW(update_mode_combo, GWLP_USERDATA, ctx_ptr as isize);
+        ctx.update_mode_combo_old_proc = SetWindowLongPtrW(
+            update_mode_combo,
             GWLP_WNDPROC,
             combo_subclass_proc as *const () as isize,
         );
@@ -907,6 +995,27 @@ fn read_language(combo: HWND) -> String {
     }
 }
 
+fn read_log_level(ctx: &DialogContext) -> String {
+    let selection = unsafe { SendMessageW(ctx.log_level_combo, CB_GETCURSEL, None, None) }.0;
+    if selection < 0 {
+        return LOG_LEVEL_ITEMS[LOG_LEVEL_DEFAULT_INDEX].to_string();
+    }
+    LOG_LEVEL_ITEMS
+        .get(selection as usize)
+        .copied()
+        .unwrap_or(LOG_LEVEL_ITEMS[LOG_LEVEL_DEFAULT_INDEX])
+        .to_string()
+}
+
+fn read_update_mode(ctx: &DialogContext) -> bool {
+    let selection = unsafe { SendMessageW(ctx.update_mode_combo, CB_GETCURSEL, None, None) }.0;
+    match selection {
+        0 => false,
+        1 => true,
+        _ => ctx.auto_install_updates,
+    }
+}
+
 fn read_audio_device(ctx: &DialogContext) -> String {
     let selection = unsafe { SendMessageW(ctx.audio_combo, CB_GETCURSEL, None, None) }.0;
     if selection < 0 {
@@ -977,9 +1086,33 @@ fn apply_language(ctx: &mut DialogContext, dlg: HWND) {
     set_text(dlg, strings.settings_title);
     set_text(ctx.focus_check, strings.focus_check);
     set_text(ctx.max_check, strings.maximize_check);
-    set_text(ctx.auto_check, strings.auto_update_check);
-    set_text(ctx.auto_install_check, strings.auto_install_check);
     set_text(ctx.autostart_check, strings.autostart_check);
+    let update_mode_selection =
+        unsafe { SendMessageW(ctx.update_mode_combo, CB_GETCURSEL, None, None) }.0;
+    unsafe {
+        SendMessageW(ctx.update_mode_combo, CB_RESETCONTENT, None, None);
+        let manual = wide(strings.update_mode_manual);
+        let automatic = wide(strings.update_mode_auto);
+        SendMessageW(
+            ctx.update_mode_combo,
+            CB_ADDSTRING,
+            None,
+            Some(LPARAM(manual.as_ptr() as isize)),
+        );
+        SendMessageW(
+            ctx.update_mode_combo,
+            CB_ADDSTRING,
+            None,
+            Some(LPARAM(automatic.as_ptr() as isize)),
+        );
+        let index = if update_mode_selection == 1 { 1 } else { 0 };
+        SendMessageW(
+            ctx.update_mode_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(index)),
+            None,
+        );
+    }
     set_text(ctx.open_config_button, strings.open_config_button);
     set_text(ctx.done_button, strings.done_button);
     refresh_update_texts(ctx);
@@ -987,8 +1120,6 @@ fn apply_language(ctx: &mut DialogContext, dlg: HWND) {
         dlg,
         ctx.focus_check,
         ctx.max_check,
-        ctx.auto_check,
-        ctx.auto_install_check,
         ctx.autostart_check,
         ctx.update_button,
         ctx.open_config_button,
@@ -997,6 +1128,8 @@ fn apply_language(ctx: &mut DialogContext, dlg: HWND) {
         ctx.progress_bar,
         ctx.combo,
         ctx.language_combo,
+        ctx.log_level_combo,
+        ctx.update_mode_combo,
         ctx.audio_combo,
     ] {
         invalidate(hwnd);
@@ -1102,11 +1235,12 @@ fn current_settings(ctx: &DialogContext) -> Settings {
         device_name: ctx.device_name.clone(),
         focus_on_connect: ctx.focus_on_connect,
         start_maximized: ctx.start_maximized,
-        auto_check_updates: ctx.auto_check_updates,
-        auto_install_updates: ctx.auto_install_updates,
+        auto_check_updates: read_update_mode(ctx),
+        auto_install_updates: read_update_mode(ctx),
         update_channel: read_channel(ctx.combo),
         language: read_language(ctx.language_combo),
         audio_output_device: read_audio_device(ctx),
+        log_level: read_log_level(ctx),
     }
 }
 
@@ -1207,6 +1341,100 @@ unsafe extern "system" fn button_subclass_proc(
     }
 }
 
+#[repr(C)]
+struct DrawItemStruct {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: HWND,
+    hdc: *mut c_void,
+    rc_item: RECT,
+    item_data: usize,
+}
+
+fn log_level_for_item(item: u32) -> &'static str {
+    LOG_LEVEL_ITEMS
+        .get(item as usize)
+        .copied()
+        .unwrap_or(LOG_LEVEL_ITEMS[LOG_LEVEL_DEFAULT_INDEX])
+}
+
+fn draw_log_level_combo_closed(ctx: &DialogContext, combo: HWND, hdc: *mut c_void) {
+    let mut rect = RECT::default();
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(combo, &mut rect) }.is_err()
+    {
+        return;
+    }
+    unsafe {
+        FillRect(hdc, &rect, ctx.card_brush);
+    }
+    fill_round_rect(hdc, &rect, ctx.s(6), COLOR_INPUT, COLOR_COMBO_BORDER);
+    let selection = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None) }.0;
+    let label = if selection >= 0 {
+        log_level_for_item(selection as u32)
+    } else {
+        LOG_LEVEL_ITEMS[LOG_LEVEL_DEFAULT_INDEX]
+    };
+    let mut text_rect = RECT {
+        left: rect.left + ctx.s(12),
+        top: rect.top,
+        right: rect.right - ctx.s(32),
+        bottom: rect.bottom,
+    };
+    draw_text_font(
+        hdc,
+        label,
+        &mut text_rect,
+        COLOR_TEXT_PRIMARY,
+        ctx.font,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    controls::draw_combo_chevron(ctx, hdc, &rect);
+}
+
+unsafe fn draw_log_level_item(ctx: &DialogContext, lparam: LPARAM) {
+    const ODS_SELECTED: u32 = 0x0001;
+    let dis = unsafe { &*(lparam.0 as *const DrawItemStruct) };
+    let hdc = dis.hdc;
+    let rect = dis.rc_item;
+    let selected = (dis.item_state & ODS_SELECTED) != 0;
+    unsafe {
+        let brush = CreateSolidBrush(if selected {
+            COLOR_HIGHLIGHT
+        } else {
+            COLOR_INPUT
+        });
+        FillRect(hdc, &rect, brush);
+        DeleteObject(brush);
+    }
+    let item = if dis.item_id == u32::MAX {
+        let selection = unsafe { SendMessageW(ctx.log_level_combo, CB_GETCURSEL, None, None) }.0;
+        if selection >= 0 {
+            selection as u32
+        } else {
+            LOG_LEVEL_DEFAULT_INDEX as u32
+        }
+    } else {
+        dis.item_id
+    };
+    let mut text_rect = RECT {
+        left: rect.left + ctx.s(12),
+        top: rect.top,
+        right: rect.right - ctx.s(8),
+        bottom: rect.bottom,
+    };
+    draw_text_font(
+        hdc,
+        log_level_for_item(item),
+        &mut text_rect,
+        COLOR_TEXT_PRIMARY,
+        ctx.font,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+}
+
 unsafe extern "system" fn combo_subclass_proc(
     hwnd: HWND,
     message: u32,
@@ -1218,6 +1446,10 @@ unsafe extern "system" fn combo_subclass_proc(
     };
     let old_proc = if hwnd == ctx.language_combo {
         ctx.language_combo_old_proc
+    } else if hwnd == ctx.log_level_combo {
+        ctx.log_level_combo_old_proc
+    } else if hwnd == ctx.update_mode_combo {
+        ctx.update_mode_combo_old_proc
     } else if hwnd == ctx.audio_combo {
         ctx.audio_combo_old_proc
     } else {
@@ -1230,7 +1462,11 @@ unsafe extern "system" fn combo_subclass_proc(
             let mut paint: PaintStruct = unsafe { std::mem::zeroed() };
             let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
             if !hdc.is_null() {
-                controls::draw_combo_closed(ctx, hwnd, hdc);
+                if hwnd == ctx.log_level_combo {
+                    draw_log_level_combo_closed(ctx, hwnd, hdc);
+                } else {
+                    controls::draw_combo_closed(ctx, hwnd, hdc);
+                }
                 unsafe {
                     EndPaint(hwnd, &paint);
                 }
@@ -1373,8 +1609,6 @@ unsafe extern "system" fn settings_window_proc(
                 let control = HWND(lparam.0 as *mut c_void);
                 let on_card = control == ctx.focus_check
                     || control == ctx.max_check
-                    || control == ctx.auto_check
-                    || control == ctx.auto_install_check
                     || control == ctx.autostart_check
                     || control == ctx.update_button;
                 unsafe {
@@ -1392,8 +1626,17 @@ unsafe extern "system" fn settings_window_proc(
         }
         WM_DRAWITEM => {
             if let Some(ctx) = dialog_context(hwnd) {
-                unsafe {
-                    controls::handle_draw_item(ctx, lparam);
+                let ctl_id = unsafe {
+                    (*(lparam.0 as *const DrawItemStruct)).ctl_id as i32
+                };
+                if ctl_id == ID_LOG_LEVEL_COMBO {
+                    unsafe {
+                        draw_log_level_item(ctx, lparam);
+                    }
+                } else {
+                    unsafe {
+                        controls::handle_draw_item(ctx, lparam);
+                    }
                 }
             }
             LRESULT(1)
@@ -1427,15 +1670,12 @@ unsafe extern "system" fn settings_window_proc(
                     invalidate(ctx.max_check);
                     emit_change(ctx);
                 }
-                ID_AUTO_CHECK => {
-                    ctx.auto_check_updates = !ctx.auto_check_updates;
-                    invalidate(ctx.auto_check);
-                    emit_change(ctx);
-                }
-                ID_AUTO_INSTALL_CHECK => {
-                    ctx.auto_install_updates = !ctx.auto_install_updates;
-                    invalidate(ctx.auto_install_check);
-                    emit_change(ctx);
+                ID_UPDATE_MODE_COMBO => {
+                    if notification == CBN_SELCHANGE {
+                        ctx.auto_install_updates = read_update_mode(ctx);
+                        invalidate(ctx.update_mode_combo);
+                        emit_change(ctx);
+                    }
                 }
                 ID_AUTOSTART_CHECK => {
                     ctx.autostart = !ctx.autostart;
@@ -1469,6 +1709,12 @@ unsafe extern "system" fn settings_window_proc(
                 }
                 ID_AUDIO_COMBO => {
                     if notification == CBN_SELCHANGE {
+                        emit_change(ctx);
+                    }
+                }
+                ID_LOG_LEVEL_COMBO => {
+                    if notification == CBN_SELCHANGE {
+                        invalidate(ctx.log_level_combo);
                         emit_change(ctx);
                     }
                 }
