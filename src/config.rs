@@ -5,6 +5,7 @@ use std::path::PathBuf;
 const DEFAULT_DEVICE_NAME: &str = "Rostfunk";
 const DEFAULT_UPDATE_CHANNEL: &str = "stable";
 const DEFAULT_LANGUAGE: &str = "auto";
+pub const DEFAULT_LOG_LEVEL: &str = "info";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -16,6 +17,7 @@ pub struct Settings {
     pub update_channel: String,
     pub language: String,
     pub audio_output_device: String,
+    pub log_level: String,
 }
 
 impl Default for Settings {
@@ -29,6 +31,7 @@ impl Default for Settings {
             update_channel: DEFAULT_UPDATE_CHANNEL.to_string(),
             language: DEFAULT_LANGUAGE.to_string(),
             audio_output_device: String::new(),
+            log_level: DEFAULT_LOG_LEVEL.to_string(),
         }
     }
 }
@@ -62,6 +65,17 @@ fn parse_language(value: &str) -> String {
         "de" => "de".to_string(),
         "en" => "en".to_string(),
         _ => DEFAULT_LANGUAGE.to_string(),
+    }
+}
+
+fn parse_log_level(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "off" => "off".to_string(),
+        "error" => "error".to_string(),
+        "warn" => "warn".to_string(),
+        "info" => "info".to_string(),
+        "debug" => "debug".to_string(),
+        _ => DEFAULT_LOG_LEVEL.to_string(),
     }
 }
 
@@ -115,12 +129,14 @@ impl Settings {
                 "update_channel" => settings.update_channel = parse_channel(value),
                 "language" => settings.language = parse_language(value),
                 "audio_output_device" => settings.audio_output_device = value.trim().to_string(),
+                "log_level" => settings.log_level = parse_log_level(value),
                 _ => {}
             }
         }
         settings.device_name = normalize_device_name(&settings.device_name);
         settings.update_channel = parse_channel(&settings.update_channel);
         settings.language = parse_language(&settings.language);
+        settings.log_level = parse_log_level(&settings.log_level);
         settings
     }
 
@@ -139,8 +155,9 @@ impl Settings {
         let device_name = normalize_device_name(&self.device_name);
         let update_channel = parse_channel(&self.update_channel);
         let language = parse_language(&self.language);
+        let log_level = parse_log_level(&self.log_level);
         let content = format!(
-            "device_name={}\nfocus_on_connect={}\nstart_maximized={}\nauto_check_updates={}\nauto_install_updates={}\n# stable or prerelease\nupdate_channel={}\n# auto, de, or en\nlanguage={}\n# empty = Windows default output device\naudio_output_device={}\n",
+            "device_name={}\nfocus_on_connect={}\nstart_maximized={}\nauto_check_updates={}\nauto_install_updates={}\n# stable or prerelease\nupdate_channel={}\n# auto, de, or en\nlanguage={}\n# empty = Windows default output device\naudio_output_device={}\n# off, error, warn, info, or debug\nlog_level={}\n",
             device_name,
             self.focus_on_connect,
             self.start_maximized,
@@ -149,6 +166,7 @@ impl Settings {
             update_channel,
             language,
             self.audio_output_device.trim(),
+            log_level,
         );
         fs::write(path, content)
     }
