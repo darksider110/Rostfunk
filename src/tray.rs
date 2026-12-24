@@ -979,6 +979,7 @@ fn show_context_menu(hwnd: HWND) {
             }
         }
         Some(ID_OPEN_SETTINGS) => {
+            crate::logging::info("Tray menu: OpenSettings clicked");
             let _ = state.sender.send(TrayAction::OpenSettings);
         }
         Some(ID_INSTALL_UPDATE) => {
