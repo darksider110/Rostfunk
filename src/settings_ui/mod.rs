@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,30 +31,35 @@ slint::include_modules!();
 const DEVICE_NAME_DEBOUNCE_MS: u64 = 600;
 const LOG_LEVEL_ITEMS: [&str; 5] = ["off", "error", "warn", "info", "debug"];
 const LOG_LEVEL_DEFAULT_INDEX: usize = 3;
-const STARTING_STALE_TIMEOUT: Duration = Duration::from_secs(2);
 
-static UI_SLOT: Mutex<UiSlot> = Mutex::new(UiSlot::Closed);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingAction {
+    None,
+    Open,
+    Focus,
+}
+
+struct UiSlot {
+    visible: bool,
+    pending: PendingAction,
+    scheduled: bool,
+    hwnd: isize,
+    pending_request: Option<OpenRequest>,
+}
+
+static UI_SLOT: Mutex<UiSlot> = Mutex::new(UiSlot {
+    visible: false,
+    pending: PendingAction::None,
+    scheduled: false,
+    hwnd: 0,
+    pending_request: None,
+});
 static NEXT_UI_GENERATION: AtomicU64 = AtomicU64::new(1);
 static UI_THREAD: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static UI_INIT_ERROR: Mutex<Option<String>> = Mutex::new(None);
-static PENDING_OPEN: Mutex<Option<OpenRequest>> = Mutex::new(None);
-static OPEN_DISPATCH_SCHEDULED: AtomicBool = AtomicBool::new(false);
-static FOCUS_DISPATCH_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static UI_RUNTIME: RefCell<Option<UiRuntime>> = const { RefCell::new(None) };
-}
-
-enum UiSlot {
-    Closed,
-    Starting {
-        generation: u64,
-        started_at: Instant,
-    },
-    Open {
-        generation: u64,
-        hwnd: isize,
-    },
 }
 
 struct OpenRequest {
@@ -229,97 +234,52 @@ fn find_settings_hwnd() -> Option<HWND> {
     ctx.found
 }
 
-fn mark_ui_slot_open(generation: u64, hwnd: isize) {
-    let action = {
-        let mut guard = UI_SLOT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let action = match &*guard {
-            UiSlot::Starting {
-                generation: active, ..
-            } if *active == generation => 1,
-            UiSlot::Open {
-                generation: active,
-                hwnd: slot_hwnd,
-            } if *active == generation && *slot_hwnd != hwnd => 2,
-            _ => 0,
-        };
-        match action {
-            1 => {
-                *guard = UiSlot::Open { generation, hwnd };
-            }
-            2 => {
-                if let UiSlot::Open {
-                    hwnd: slot_hwnd, ..
-                } = &mut *guard
-                {
-                    *slot_hwnd = hwnd;
-                }
-            }
-            _ => {}
-        }
-        action
-    };
-    if action == 1 {
-        logging::info(format!(
-            "Settings UI transitioned to Open: generation={generation} hwnd=0x{:x}",
-            hwnd as usize
-        ));
-    }
-}
-
-fn release_ui_slot(generation: u64) {
-    let released = {
-        let mut guard = UI_SLOT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let is_current = match &*guard {
-            UiSlot::Starting {
-                generation: active, ..
-            }
-            | UiSlot::Open {
-                generation: active, ..
-            } => *active == generation,
-            UiSlot::Closed => false,
-        };
-        if is_current {
-            *guard = UiSlot::Closed;
-            true
-        } else {
-            false
-        }
-    };
-    if released {
-        logging::info(format!("Settings slot -> Closed: generation={generation}"));
-    }
-}
-
-fn slot_hwnd_for_generation(generation: u64) -> isize {
-    let guard = UI_SLOT
+fn update_slot_hwnd(hwnd: isize) {
+    let mut slot = UI_SLOT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match &*guard {
-        UiSlot::Open {
-            generation: active,
-            hwnd,
-        } if *active == generation => *hwnd,
-        _ => 0,
+    if slot.visible {
+        slot.hwnd = hwnd;
     }
 }
 
-fn slot_debug_label(slot: &UiSlot) -> String {
-    match slot {
-        UiSlot::Closed => "Closed".to_owned(),
-        UiSlot::Starting {
-            generation,
-            started_at,
-        } => format!(
-            "Starting(gen={generation}, age_ms={})",
-            started_at.elapsed().as_millis()
-        ),
-        UiSlot::Open {
-            generation, hwnd, ..
-        } => format!("Open(gen={generation}, hwnd=0x{:x})", *hwnd as usize),
+fn clear_slot_on_close() -> Option<OpenRequest> {
+    let request = {
+        let mut slot = UI_SLOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.visible = false;
+        slot.pending = PendingAction::None;
+        slot.hwnd = 0;
+        slot.pending_request.take()
+    };
+    if let Some(request) = request.as_ref() {
+        logging::info(format!(
+            "Settings pending open discarded on close: generation={}",
+            request.generation
+        ));
+    }
+    request
+}
+
+fn fail_pending_open(prefix: &str) {
+    let request = {
+        let mut slot = UI_SLOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.visible = false;
+        slot.pending = PendingAction::None;
+        slot.scheduled = false;
+        slot.hwnd = 0;
+        slot.pending_request.take()
+    };
+    if let Some(request) = request {
+        logging::error(format!("{prefix}: generation={}", request.generation));
+        let _ = request.events.send(UiEvent::Close {
+            install_finished: false,
+        });
+    } else {
+        logging::error(prefix);
     }
 }
 
@@ -497,12 +457,17 @@ fn finish_close(state: &Rc<RefCell<UiState>>) {
     let generation = st.generation;
     let install_finished = st.install_finished;
     let session = st.session.take();
-    release_ui_slot(generation);
+    let discarded = clear_slot_on_close();
     logging::info(format!(
         "Settings UI close requested: generation={generation} install_finished={install_finished}"
     ));
     if let Some(events) = session {
         let _ = events.send(UiEvent::Close { install_finished });
+    }
+    if let Some(request) = discarded {
+        let _ = request.events.send(UiEvent::Close {
+            install_finished: false,
+        });
     }
     drop(st);
     UI_RUNTIME.with(|slot| {
@@ -512,28 +477,6 @@ fn finish_close(state: &Rc<RefCell<UiState>>) {
             }
         }
     });
-}
-
-fn take_pending_open() -> Option<OpenRequest> {
-    PENDING_OPEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-}
-
-fn fail_pending_open(prefix: &str) {
-    if let Some(request) = take_pending_open() {
-        logging::error(format!(
-            "{prefix}: generation={}",
-            request.generation
-        ));
-        release_ui_slot(request.generation);
-        let _ = request.events.send(UiEvent::Close {
-            install_finished: false,
-        });
-    } else {
-        logging::error(prefix);
-    }
 }
 
 fn ensure_ui_thread() -> Result<bool, String> {
@@ -558,40 +501,57 @@ fn ensure_ui_thread() -> Result<bool, String> {
     Ok(true)
 }
 
-fn schedule_open_dispatch() -> bool {
-    if OPEN_DISPATCH_SCHEDULED.swap(true, Ordering::AcqRel) {
-        return true;
-    }
-    let result = slint::invoke_from_event_loop(|| {
-        OPEN_DISPATCH_SCHEDULED.store(false, Ordering::Release);
-        process_pending_open_ui();
-    });
+fn schedule_drain_invoke() -> bool {
+    let result = slint::invoke_from_event_loop(drain_ui_action);
     if result.is_err() {
-        OPEN_DISPATCH_SCHEDULED.store(false, Ordering::Release);
+        let mut slot = UI_SLOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.scheduled = false;
         false
     } else {
         true
     }
 }
 
-fn schedule_focus_dispatch() {
-    if FOCUS_DISPATCH_SCHEDULED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let result = slint::invoke_from_event_loop(|| {
-        FOCUS_DISPATCH_SCHEDULED.store(false, Ordering::Release);
-        let command = UiCommand::Focus;
-        match command {
-            UiCommand::Focus => focus_settings_window_ui(),
+fn drain_ui_action() {
+    let (action, hwnd, request) = {
+        let mut slot = UI_SLOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let action = std::mem::replace(&mut slot.pending, PendingAction::None);
+        slot.scheduled = false;
+        let hwnd = slot.hwnd;
+        let request = if action == PendingAction::Open {
+            slot.pending_request.take()
+        } else {
+            None
+        };
+        (action, hwnd, request)
+    };
+    match action {
+        PendingAction::None => {}
+        PendingAction::Focus => {
+            let command = UiCommand::Focus;
+            match command {
+                UiCommand::Focus => focus_settings_window_ui(hwnd),
+            }
         }
-    });
-    if result.is_err() {
-        FOCUS_DISPATCH_SCHEDULED.store(false, Ordering::Release);
-        logging::debug("Settings focus dispatch skipped: Slint event loop unavailable");
+        PendingAction::Open => process_pending_open_ui(request),
     }
 }
 
-fn focus_settings_window_ui() {
+fn focus_settings_window_ui(hwnd: isize) {
+    let visible = {
+        let slot = UI_SLOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.visible
+    };
+    if !visible {
+        logging::debug("Settings focus skipped: window no longer visible");
+        return;
+    }
     let runtime = UI_RUNTIME.with(|slot| {
         slot.borrow()
             .as_ref()
@@ -603,31 +563,37 @@ fn focus_settings_window_ui() {
     let Some(ui) = ui_weak.upgrade() else {
         return;
     };
-    let (generation, closed) = {
-        let st = state.borrow();
-        (st.generation, st.closed)
-    };
-    if closed {
+    if state.borrow().closed {
+        logging::debug("Settings focus skipped: logical window is closed");
         return;
     }
     let _ = ui.show();
     ui.window().request_redraw();
-    if let Some(hwnd) = find_settings_hwnd() {
-        mark_ui_slot_open(generation, hwnd.0 as isize);
-        bring_to_front(hwnd);
-    } else {
-        let hwnd = slot_hwnd_for_generation(generation);
-        if hwnd != 0 {
-            bring_to_front(hwnd_from_isize(hwnd));
+    let mut target_hwnd = hwnd;
+    if target_hwnd == 0
+        || !unsafe { IsWindow(Some(hwnd_from_isize(target_hwnd))) }.as_bool()
+    {
+        target_hwnd = find_settings_hwnd()
+            .map(|found| found.0 as isize)
+            .unwrap_or(0);
+        if target_hwnd != 0 {
+            update_slot_hwnd(target_hwnd);
         }
     }
+    if target_hwnd != 0 {
+        bring_to_front(hwnd_from_isize(target_hwnd));
+    } else {
+        logging::debug("Settings focus skipped: no live HWND available");
+    }
     logging::debug(format!(
-        "Settings focus handled on UI thread: generation={generation}"
+        "Settings focus handled on UI thread: hwnd=0x{:x}",
+        target_hwnd as usize
     ));
 }
 
-fn process_pending_open_ui() {
-    let Some(request) = take_pending_open() else {
+fn process_pending_open_ui(request: Option<OpenRequest>) {
+    let Some(request) = request else {
+        logging::debug("Settings open skipped: no pending request");
         return;
     };
     let generation = request.generation;
@@ -640,7 +606,6 @@ fn process_pending_open_ui() {
         logging::error(format!(
             "Settings UI runtime unavailable while processing open: generation={generation}"
         ));
-        release_ui_slot(generation);
         let _ = request.events.send(UiEvent::Close {
             install_finished: false,
         });
@@ -650,7 +615,6 @@ fn process_pending_open_ui() {
         logging::error(format!(
             "Settings UI component unavailable while processing open: generation={generation}"
         ));
-        release_ui_slot(generation);
         let _ = request.events.send(UiEvent::Close {
             install_finished: false,
         });
@@ -737,10 +701,22 @@ fn process_pending_open_ui() {
         return;
     }
     ui.window().request_redraw();
-    logging::info(format!("Settings UI open applied: generation={generation}"));
-    if let Some(hwnd) = find_settings_hwnd() {
-        mark_ui_slot_open(generation, hwnd.0 as isize);
-        bring_to_front(hwnd);
+    let resolved_hwnd = find_settings_hwnd()
+        .map(|hwnd| hwnd.0 as isize)
+        .unwrap_or(0);
+    {
+        let mut slot = UI_SLOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.visible = true;
+        slot.hwnd = resolved_hwnd;
+    }
+    logging::info(format!(
+        "Settings UI open applied: generation={generation} hwnd=0x{:x}",
+        resolved_hwnd as usize
+    ));
+    if resolved_hwnd != 0 {
+        bring_to_front(hwnd_from_isize(resolved_hwnd));
     } else {
         logging::debug(format!(
             "Settings UI hwnd not yet resolved after show: generation={generation}"
@@ -779,144 +755,106 @@ where
     };
     let autostart = crate::tray::is_autostart_enabled();
     let current_settings = current.clone();
+    let generation = NEXT_UI_GENERATION.fetch_add(1, Ordering::Relaxed);
+
+    let mut focus_hwnd = 0isize;
+    let mut need_schedule = false;
+    let mut event_rx_opt = None;
+
+    {
+        let mut slot = UI_SLOT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        logging::info(format!(
+            "Settings open request: generation={generation} visible={} pending={:?} scheduled={} hwnd=0x{:x}",
+            slot.visible,
+            slot.pending,
+            slot.scheduled,
+            slot.hwnd as usize
+        ));
+        if slot.visible {
+            if slot.pending == PendingAction::None {
+                slot.pending = PendingAction::Focus;
+            }
+            focus_hwnd = slot.hwnd;
+            if !slot.scheduled {
+                slot.scheduled = true;
+                need_schedule = true;
+            }
+        } else {
+            let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
+            event_rx_opt = Some(event_rx);
+            let request = OpenRequest {
+                generation,
+                settings: current_settings.clone(),
+                language,
+                audio_device_ids: audio_device_ids.clone(),
+                audio_device_labels: audio_device_labels.clone(),
+                audio_index,
+                autostart,
+                initial_update: initial_update.clone(),
+                initial_staged: initial_staged.clone(),
+                events: event_tx,
+            };
+            slot.pending = PendingAction::Open;
+            slot.pending_request = Some(request);
+            if !slot.scheduled {
+                slot.scheduled = true;
+                need_schedule = true;
+            }
+        }
+    }
+
+    let Some(event_rx) = event_rx_opt else {
+        if focus_hwnd == 0 {
+            if let Some(hwnd) = find_settings_hwnd() {
+                focus_hwnd = hwnd.0 as isize;
+                update_slot_hwnd(focus_hwnd);
+            }
+        }
+        if focus_hwnd != 0 {
+            bring_to_front(hwnd_from_isize(focus_hwnd));
+        } else {
+            logging::debug("Settings focus requested but no live HWND was found yet");
+        }
+        if need_schedule && !schedule_drain_invoke() {
+            logging::debug("Settings focus dispatch skipped: Slint event loop unavailable");
+        }
+        return false;
+    };
+
+    let spawned = match ensure_ui_thread() {
+        Ok(spawned) => spawned,
+        Err(error) => {
+            logging::error(format!(
+                "Settings UI thread unavailable: generation={generation}: {error}"
+            ));
+            fail_pending_open("Settings UI thread unavailable");
+            return false;
+        }
+    };
+    if !spawned && need_schedule && !schedule_drain_invoke() {
+        logging::error(format!(
+            "Settings UI open dispatch failed: generation={generation}"
+        ));
+        fail_pending_open("Settings UI open dispatch failed");
+        return false;
+    }
 
     loop {
-        let generation = NEXT_UI_GENERATION.fetch_add(1, Ordering::Relaxed);
-        let mut open_new = false;
-        let mut focus_hwnd = 0isize;
-        let mut focus_generation = 0u64;
-
-        {
-            let mut guard = UI_SLOT
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            logging::info(format!(
-                "Settings open request: request_generation={generation} slot={}",
-                slot_debug_label(&guard)
-            ));
-            match &mut *guard {
-                UiSlot::Closed => {
-                    *guard = UiSlot::Starting {
-                        generation,
-                        started_at: Instant::now(),
-                    };
-                    open_new = true;
-                }
-                UiSlot::Starting {
-                    generation: active_generation,
-                    started_at,
-                } => {
-                    if started_at.elapsed() >= STARTING_STALE_TIMEOUT {
-                        logging::warn(format!(
-                            "Settings UI Starting timeout after {}ms: resetting stale generation={}",
-                            started_at.elapsed().as_millis(),
-                            *active_generation
-                        ));
-                        *guard = UiSlot::Starting {
-                            generation,
-                            started_at: Instant::now(),
-                        };
-                        open_new = true;
-                    } else {
-                        logging::debug(format!(
-                            "Settings open coalesced while Starting: generation={}",
-                            *active_generation
-                        ));
-                        return false;
-                    }
-                }
-                UiSlot::Open {
-                    generation: active_generation,
-                    hwnd,
-                } => {
-                    let hwnd_valid = *hwnd == 0
-                        || unsafe { IsWindow(Some(hwnd_from_isize(*hwnd))) }.as_bool();
-                    if !hwnd_valid {
-                        logging::warn(format!(
-                            "Settings UI Open hwnd invalid: generation={} hwnd=0x{:x}",
-                            *active_generation, *hwnd as usize
-                        ));
-                        *guard = UiSlot::Starting {
-                            generation,
-                            started_at: Instant::now(),
-                        };
-                        open_new = true;
-                    } else {
-                        focus_hwnd = *hwnd;
-                        focus_generation = *active_generation;
-                    }
-                }
-            }
-        }
-
-        if !open_new {
-            if focus_hwnd == 0 {
-                if let Some(hwnd) = find_settings_hwnd() {
-                    focus_hwnd = hwnd.0 as isize;
-                    mark_ui_slot_open(focus_generation, focus_hwnd);
-                }
-            }
-            if focus_hwnd != 0 {
-                bring_to_front(hwnd_from_isize(focus_hwnd));
-            } else {
-                logging::debug("Settings focus requested but no live HWND was found yet");
-            }
-            schedule_focus_dispatch();
-            return false;
-        }
-
-        let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
-        let request = OpenRequest {
-            generation,
-            settings: current_settings.clone(),
-            language,
-            audio_device_ids: audio_device_ids.clone(),
-            audio_device_labels: audio_device_labels.clone(),
-            audio_index,
-            autostart,
-            initial_update: initial_update.clone(),
-            initial_staged: initial_staged.clone(),
-            events: event_tx,
-        };
-        *PENDING_OPEN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(request);
-
-        let spawned = match ensure_ui_thread() {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                logging::error(format!(
-                    "Settings UI thread unavailable: generation={generation}: {error}"
+        match event_rx.recv() {
+            Ok(UiEvent::Changed(settings)) => on_change(&settings),
+            Ok(UiEvent::Close { install_finished }) => {
+                logging::info(format!(
+                    "Settings dialog closed: generation={generation} install_finished={install_finished}"
                 ));
-                let _ = take_pending_open();
-                release_ui_slot(generation);
-                return false;
+                return install_finished;
             }
-        };
-        if !spawned && !schedule_open_dispatch() {
-            logging::error(format!(
-                "Settings UI open dispatch failed: generation={generation}"
-            ));
-            let _ = take_pending_open();
-            release_ui_slot(generation);
-            return false;
-        }
-
-        loop {
-            match event_rx.recv() {
-                Ok(UiEvent::Changed(settings)) => on_change(&settings),
-                Ok(UiEvent::Close { install_finished }) => {
-                    logging::info(format!(
-                        "Settings dialog closed: generation={generation} install_finished={install_finished}"
-                    ));
-                    return install_finished;
-                }
-                Err(_) => {
-                    logging::error(format!(
-                        "Settings UI event channel closed unexpectedly: generation={generation}"
-                    ));
-                    return false;
-                }
+            Err(_) => {
+                logging::error(format!(
+                    "Settings UI event channel closed unexpectedly: generation={generation}"
+                ));
+                return false;
             }
         }
     }
@@ -1234,33 +1172,23 @@ fn run_ui_thread() {
                     }
                 }
             }
-            let (generation, closed) = {
+            let closed = {
                 let st = state.borrow();
                 refresh_status(&ui, &st);
-                (st.generation, st.closed)
+                st.closed
             };
             if !closed {
                 let needs_resolve = {
-                    let guard = UI_SLOT
+                    let slot = UI_SLOT
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match &*guard {
-                        UiSlot::Starting {
-                            generation: active, ..
-                        } if *active == generation => true,
-                        UiSlot::Open {
-                            generation: active,
-                            hwnd,
-                        } if *active == generation => {
-                            *hwnd == 0
-                                || !unsafe { IsWindow(Some(hwnd_from_isize(*hwnd))) }.as_bool()
-                        }
-                        _ => false,
-                    }
+                    slot.visible
+                        && (slot.hwnd == 0
+                            || !unsafe { IsWindow(Some(hwnd_from_isize(slot.hwnd))) }.as_bool())
                 };
                 if needs_resolve {
                     if let Some(hwnd) = find_settings_hwnd() {
-                        mark_ui_slot_open(generation, hwnd.0 as isize);
+                        update_slot_hwnd(hwnd.0 as isize);
                         bring_to_front(hwnd);
                     }
                 }
@@ -1283,8 +1211,8 @@ fn run_ui_thread() {
         });
     });
 
-    if !schedule_open_dispatch() {
-        process_pending_open_ui();
+    if !schedule_drain_invoke() {
+        drain_ui_action();
     }
 
     if let Err(error) = slint::run_event_loop_until_quit() {
