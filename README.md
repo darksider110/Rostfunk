@@ -51,7 +51,7 @@ The installer is written to `installer\Output\Rostfunk-Setup.exe`.
 
 ## Settings
 
-Rostfunk provides a native dark Windows Settings dialog, opened via **`Einstellungen...`** in the system tray. The dialog also includes a button to open `%APPDATA%\Rostfunk\config.ini` directly in the default text editor.
+Rostfunk provides a custom dark Slint Settings dialog, opened via **`Einstellungen...`** in the system tray. The dialog also includes a button to open `%APPDATA%\Rostfunk\config.ini` directly in the default text editor.
 
 Settings are stored in `%APPDATA%\Rostfunk\config.ini` (falling back to `./config.ini` if `APPDATA` is unset) using a simple `key=value` format:
 
@@ -87,5 +87,5 @@ Rostfunk is an unofficial, AirPlay-compatible receiver. It is not affiliated wit
 
 ## License
 
-Rostfunk is licensed under the GNU General Public License v3.0 only (GPL-3.0-only) — see `LICENSE`. It uses `rust-airplay`, which is licensed under GPL-3.0-or-later (used under GPL-3.0-only in Rostfunk), and `rusty_aac`, which is licensed under Apache-2.0.
+Rostfunk is licensed under the GNU General Public License v3.0 only (GPL-3.0-only) — see `LICENSE`. It uses `rust-airplay`, which is licensed under GPL-3.0-or-later (used under GPL-3.0-only in Rostfunk), `rusty_aac`, which is licensed under Apache-2.0, and Slint (`GPL-3.0-only`, used under `GPL-3.0-only` in Rostfunk).
 The app icon (`assets/AppIcon.svg` / `assets/rostfunk.ico`) was initially generated with AI and vectorized manually.

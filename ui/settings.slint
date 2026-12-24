@@ -1,0 +1,539 @@
+import { Theme } from "theme.slint";
+
+component Card inherits Rectangle {
+    in property <string> heading;
+    background: Theme.cardBg;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.cardBorder;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            height: 18px;
+            Text {
+                text: root.heading;
+                color: Theme.accent;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 0.8px;
+                vertical-alignment: center;
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: Theme.divider;
+        }
+
+        @children
+    }
+}
+
+component FormRow inherits HorizontalLayout {
+    in property <string> label;
+    spacing: 12px;
+
+    Text {
+        width: 170px;
+        text: root.label;
+        color: Theme.textSecondary;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    @children
+}
+
+component TextField inherits Rectangle {
+    in-out property <string> text;
+    callback edited(string);
+    height: 36px;
+    border-radius: 8px;
+    border-width: 1px;
+    background: input.has-focus ? Theme.inputHover : Theme.inputBg;
+    border-color: input.has-focus ? Theme.accent : Theme.inputBorder;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+
+        input := TextInput {
+            text <=> root.text;
+            color: Theme.textPrimary;
+            font-size: 13px;
+            vertical-alignment: center;
+            single-line: true;
+            edited => {
+                root.edited(root.text);
+            }
+        }
+    }
+}
+
+component SelectBox inherits Rectangle {
+    in property <[string]> items;
+    in-out property <int> selected: 0;
+    callback changed(int);
+    height: 36px;
+    border-radius: 8px;
+    border-width: 1px;
+    background: field-touch.has-hover ? Theme.inputHover : Theme.inputBg;
+    border-color: popup.is-open ? Theme.accent : Theme.inputBorder;
+
+    popup := PopupWindow {
+        x: root.absolute-position.x;
+        y: root.absolute-position.y + root.height + 4px;
+        width: root.width;
+        height: (root.items.length * 34) * 1px + 12px;
+
+        Rectangle {
+            background: Theme.cardBg;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.inputBorder;
+
+            VerticalLayout {
+                padding: 4px;
+                spacing: 2px;
+
+                for item[index] in root.items : Rectangle {
+                    height: 32px;
+                    border-radius: 6px;
+                    background: index == root.selected ? Theme.accentSoft : item-touch.has-hover ? Theme.inputHover : transparent;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+
+                        Text {
+                            text: item;
+                            color: index == root.selected ? Theme.textPrimary : Theme.textSecondary;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                        }
+                    }
+
+                    item-touch := TouchArea {
+                        clicked => {
+                            root.selected = index;
+                            root.changed(index);
+                            popup.close();
+                        }
+                        mouse-cursor: pointer;
+                    }
+                }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+
+        Text {
+            text: root.items[root.selected];
+            color: Theme.textPrimary;
+            font-size: 13px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        Path {
+            width: 10px;
+            height: 10px;
+            viewbox-width: 10;
+            viewbox-height: 6;
+            cross-axis-self-alignment: center;
+            commands: "M 1 1 L 5 5 L 9 1";
+            stroke: Theme.textMuted;
+            stroke-width: 1.5px;
+            fill: transparent;
+        }
+    }
+
+    field-touch := TouchArea {
+        clicked => {
+            if popup.is-open {
+                popup.close();
+            } else {
+                popup.show();
+            }
+        }
+        mouse-cursor: pointer;
+    }
+}
+
+component CheckRow inherits Rectangle {
+    in property <string> label;
+    in-out property <bool> checked;
+    callback toggled(bool);
+    height: 30px;
+    background: transparent;
+
+    HorizontalLayout {
+        alignment: start;
+        cross-axis-alignment: center;
+        spacing: 10px;
+
+        Rectangle {
+            width: 18px;
+            height: 18px;
+            cross-axis-self-alignment: center;
+            border-radius: 4px;
+            border-width: 1px;
+            background: root.checked ? Theme.accent : Theme.inputBg;
+            border-color: root.checked ? Theme.accent : Theme.checkboxBorder;
+
+            Text {
+                visible: root.checked;
+                text: "✓";
+                color: Theme.white;
+                font-size: 12px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            height: 18px;
+            cross-axis-self-alignment: center;
+            text: root.label;
+            color: Theme.textPrimary;
+            font-size: 13px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+        mouse-cursor: pointer;
+    }
+}
+
+component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> active: true;
+    callback clicked();
+    height: 36px;
+    border-radius: 8px;
+    border-width: 1px;
+    background: !root.active ? Theme.inputBg : root.primary ? (touch.pressed ? Theme.accentPressed : touch.has-hover ? Theme.accentHover : Theme.accent) : (touch.pressed ? Theme.inputHover : touch.has-hover ? Theme.accentSoft : Theme.inputBg);
+    border-color: root.active && root.primary ? Theme.accent : Theme.inputBorder;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+
+        Text {
+            text: root.text;
+            color: root.active ? (root.primary ? Theme.white : Theme.textPrimary) : Theme.textMuted;
+            font-size: 13px;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.active;
+        clicked => {
+            root.clicked();
+        }
+        mouse-cursor: pointer;
+    }
+}
+
+export component SettingsWindow inherits Window {
+    in property <string> window-title;
+    in property <string> section-connection;
+    in property <string> section-general;
+    in property <string> section-updates;
+    in property <string> device-name-label;
+    in property <string> focus-check;
+    in property <string> maximize-check;
+    in property <string> language-label;
+    in property <string> channel-label;
+    in property <string> log-level-label;
+    in property <string> audio-output-label;
+    in property <string> update-mode-label;
+    in property <string> autostart-check;
+    in property <string> open-config-button;
+    in property <string> done-button;
+    in property <string> update-button-text;
+    in property <string> update-status-text;
+    in property <string> app-version;
+
+    in property <[string]> language-options;
+    in property <[string]> channel-options;
+    in property <[string]> log-level-options;
+    in property <[string]> update-mode-options;
+    in property <[string]> audio-options;
+
+    in-out property <string> device-name;
+    in-out property <int> audio-index: 0;
+    in-out property <bool> focus-on-connect;
+    in-out property <bool> start-maximized;
+    in-out property <int> language-index: 0;
+    in-out property <int> log-level-index: 3;
+    in-out property <bool> autostart;
+    in-out property <int> update-channel-index: 0;
+    in-out property <int> update-mode-index: 1;
+
+    in property <bool> update-busy;
+    in property <bool> update-progress-visible;
+    in property <float> update-progress: 0.0;
+    in property <int> status-kind: 0;
+
+    callback device-name-edited(string);
+    callback audio-changed(int);
+    callback focus-changed(bool);
+    callback maximized-changed(bool);
+    callback language-changed(int);
+    callback log-level-changed(int);
+    callback autostart-changed(bool);
+    callback update-channel-changed(int);
+    callback update-mode-changed(int);
+    callback open-config-clicked();
+    callback update-clicked();
+    callback close-clicked();
+    callback poll();
+
+    title: root.window-title;
+    no-frame: false;
+    resize-border-width: 0px;
+    width: 620px;
+    height: 880px;
+    background: Theme.windowBg;
+
+    Timer {
+        interval: 50ms;
+        running: true;
+        triggered => {
+            root.poll();
+        }
+    }
+
+    VerticalLayout {
+        padding: 20px;
+        spacing: 14px;
+
+        HorizontalLayout {
+            alignment: space-between;
+            cross-axis-alignment: center;
+            spacing: 12px;
+
+            Text {
+                text: root.window-title;
+                color: Theme.textPrimary;
+                font-size: 20px;
+                font-weight: 600;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                height: 1px;
+                cross-axis-self-alignment: center;
+                background: transparent;
+            }
+            Text {
+                text: "v" + root.app-version;
+                color: Theme.textMuted;
+                font-size: 12px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+
+        Card {
+            heading: root.section-connection;
+
+            VerticalLayout {
+                spacing: 10px;
+
+                FormRow {
+                    label: root.device-name-label;
+
+                    TextField {
+                        horizontal-stretch: 1;
+                        text: root.device-name;
+                        edited(value) => {
+                            root.device-name = value;
+                            root.device-name-edited(value);
+                        }
+                    }
+                }
+
+                FormRow {
+                    label: root.audio-output-label;
+
+                    SelectBox {
+                        horizontal-stretch: 1;
+                        items: root.audio-options;
+                        selected <=> root.audio-index;
+                        changed(index) => {
+                            root.audio-changed(index);
+                        }
+                    }
+                }
+
+                CheckRow {
+                    label: root.focus-check;
+                    checked <=> root.focus-on-connect;
+                    toggled(value) => {
+                        root.focus-changed(value);
+                    }
+                }
+
+                CheckRow {
+                    label: root.maximize-check;
+                    checked <=> root.start-maximized;
+                    toggled(value) => {
+                        root.maximized-changed(value);
+                    }
+                }
+            }
+        }
+
+        Card {
+            heading: root.section-general;
+
+            VerticalLayout {
+                spacing: 10px;
+
+                FormRow {
+                    label: root.language-label;
+
+                    SelectBox {
+                        horizontal-stretch: 1;
+                        items: root.language-options;
+                        selected <=> root.language-index;
+                        changed(index) => {
+                            root.language-changed(index);
+                        }
+                    }
+                }
+
+                FormRow {
+                    label: root.log-level-label;
+
+                    SelectBox {
+                        horizontal-stretch: 1;
+                        items: root.log-level-options;
+                        selected <=> root.log-level-index;
+                        changed(index) => {
+                            root.log-level-changed(index);
+                        }
+                    }
+                }
+
+                CheckRow {
+                    label: root.autostart-check;
+                    checked <=> root.autostart;
+                    toggled(value) => {
+                        root.autostart-changed(value);
+                    }
+                }
+
+                Button {
+                    text: root.open-config-button;
+                    clicked => {
+                        root.open-config-clicked();
+                    }
+                }
+            }
+        }
+
+        Card {
+            heading: root.section-updates;
+
+            VerticalLayout {
+                spacing: 10px;
+
+                FormRow {
+                    label: root.channel-label;
+
+                    SelectBox {
+                        horizontal-stretch: 1;
+                        items: root.channel-options;
+                        selected <=> root.update-channel-index;
+                        changed(index) => {
+                            root.update-channel-changed(index);
+                        }
+                    }
+                }
+
+                FormRow {
+                    label: root.update-mode-label;
+
+                    SelectBox {
+                        horizontal-stretch: 1;
+                        items: root.update-mode-options;
+                        selected <=> root.update-mode-index;
+                        changed(index) => {
+                            root.update-mode-changed(index);
+                        }
+                    }
+                }
+
+                Button {
+                    text: root.update-button-text;
+                    primary: !root.update-busy;
+                    active: !root.update-busy;
+                    clicked => {
+                        root.update-clicked();
+                    }
+                }
+
+                Text {
+                    visible: !root.update-status-text.is-empty;
+                    text: root.update-status-text;
+                    color: root.status-kind == 1 ? Theme.statusOk : root.status-kind == 2 ? Theme.statusUpdate : root.status-kind == 3 ? Theme.statusError : Theme.textSecondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                if root.update-progress-visible : Rectangle {
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.progressTrack;
+                    clip: true;
+
+                    Rectangle {
+                        width: parent.width * root.update-progress.clamp(0.0, 1.0);
+                        height: parent.height;
+                        border-radius: 3px;
+                        background: Theme.accent;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+
+            Button {
+                horizontal-stretch: 1;
+                text: root.done-button;
+                clicked => {
+                    root.close-clicked();
+                }
+            }
+        }
+    }
+}

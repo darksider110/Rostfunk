@@ -109,4 +109,8 @@ fn main() {
     }
 
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
+
+    println!("cargo:rerun-if-changed=ui/theme.slint");
+    println!("cargo:rerun-if-changed=ui/settings.slint");
+    slint_build::compile("ui/settings.slint").unwrap();
 }

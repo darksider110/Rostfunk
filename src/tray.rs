@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 use windows::core::{Error, PCWSTR};
 
 use crate::i18n::{Language, Strings};
+use crate::settings_ui::theme::{
+    COLOR_ACCENT, COLOR_ACCENT_SOFT, COLOR_CARD_BG, COLOR_CARD_BORDER, COLOR_DIVIDER,
+    COLOR_TEXT_MUTED, COLOR_TEXT_PRIMARY, COLOR_TEXT_SECONDARY, COLOR_TOAST_BG,
+    COLOR_TOAST_BODY, COLOR_TOAST_BORDER, COLOR_TOAST_TITLE,
+};
 use windows::Win32::Foundation::{
     GetLastError, ERROR_CLASS_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, E_FAIL,
     HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -21,13 +26,14 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
-    LoadIconW, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu,
-    HICON, HMENU, HWND_MESSAGE, HWND_TOPMOST, IDI_APPLICATION, MENU_ITEM_FLAGS, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU,
-    WM_LBUTTONDOWN, WM_NULL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, LoadCursorW, LoadIconW, PostMessageW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HICON, HTCLIENT,
+    HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, IDI_APPLICATION, MSG, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const TRAY_ID: u32 = 1;
@@ -41,10 +47,15 @@ const TOAST_TIMER_ID: usize = 1;
 const TOAST_WIDTH: i32 = 380;
 const TOAST_MARGIN: i32 = 16;
 
-const COLOR_TOAST_BG: u32 = 0x002A221E; // #1E222A
-const COLOR_TOAST_BORDER: u32 = 0x004A3D36; // #363D4A
-const COLOR_TOAST_TITLE: u32 = 0x00F8F5F3; // #F3F5F8
-const COLOR_TOAST_BODY: u32 = 0x00CCC0B8; // #B8C0CC
+const POPUP_WINDOW_CLASS: &str = "RostfunkTrayPopupClass";
+const POPUP_WIDTH: i32 = 248;
+const POPUP_PAD_Y: i32 = 6;
+const POPUP_ITEM_HEIGHT: i32 = 34;
+const POPUP_HEADER_HEIGHT: i32 = 30;
+const POPUP_SEPARATOR_HEIGHT: i32 = 9;
+const VK_ESCAPE: u32 = 0x1B;
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWCP_ROUND: i32 = 2;
 
 const DT_LEFT: u32 = 0x0000;
 const DT_VCENTER: u32 = 0x0004;
@@ -58,6 +69,7 @@ const SPI_GETWORKAREA: u32 = 48;
 
 static TOAST_HWND: AtomicIsize = AtomicIsize::new(0);
 static TOAST_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+static POPUP_CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 static TOAST_TITLE: Mutex<String> = Mutex::new(String::new());
 static TOAST_BODY: Mutex<String> = Mutex::new(String::new());
 
@@ -104,6 +116,19 @@ unsafe extern "system" {
         hbrflickerfree: *mut c_void,
         flags: u32,
     ) -> i32;
+    fn MonitorFromPoint(point: POINT, flags: u32) -> *mut c_void;
+    fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
+    fn SetFocus(hwnd: HWND) -> HWND;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        attribute: u32,
+        value: *const c_void,
+        size: u32,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -129,6 +154,16 @@ unsafe extern "system" {
     fn DeleteObject(ho: *mut c_void) -> i32;
     fn FillRect(hdc: *mut c_void, rect: *const RECT, brush: *mut c_void) -> i32;
     fn FrameRect(hdc: *mut c_void, rect: *const RECT, brush: *mut c_void) -> i32;
+    fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
+    fn RoundRect(
+        hdc: *mut c_void,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        width: i32,
+        height: i32,
+    ) -> i32;
     fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
     fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
     fn DrawTextW(
@@ -162,6 +197,31 @@ struct WndClassW {
     background_brush: *mut c_void,
     menu_name: *const u16,
     class_name: *const u16,
+}
+
+#[repr(C)]
+struct MonitorInfo {
+    cb_size: u32,
+    rc_monitor: RECT,
+    rc_work: RECT,
+    dw_flags: u32,
+}
+
+struct PopupItem {
+    id: u32,
+    text: String,
+    enabled: bool,
+    separator: bool,
+    header: bool,
+}
+
+struct PopupState {
+    items: Vec<PopupItem>,
+    rects: Vec<RECT>,
+    hover: Option<usize>,
+    chosen: Option<u32>,
+    dismissed: bool,
+    dpi: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,6 +550,17 @@ fn paint_toast(hwnd: HWND) {
     let raw_dpi = unsafe { GetDpiForWindow(hwnd) };
     let dpi = if raw_dpi == 0 { 96 } else { raw_dpi };
     let s = |value: i32| ((value as f64) * (dpi as f64) / 96.0).round() as i32;
+    unsafe {
+        let accent = CreateSolidBrush(COLOR_ACCENT);
+        let accent_rect = RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.left + s(3),
+            bottom: rect.bottom,
+        };
+        FillRect(hdc, &accent_rect, accent);
+        DeleteObject(accent);
+    }
     let title_font = create_toast_font(s(16), 600);
     let body_font = create_toast_font(s(14), 400);
     let title = TOAST_TITLE
@@ -744,103 +815,499 @@ fn show_context_menu(hwnd: HWND) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let menu = match unsafe { CreatePopupMenu() } {
-        Ok(menu) => menu,
-        Err(_) => return,
-    };
+    let raw_dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if raw_dpi == 0 { 96 } else { raw_dpi };
+    let s = |value: i32| scale_dpi(dpi, value);
 
-    let built = build_menu(menu, connected, update_version.as_deref(), language);
-    if built.is_err() {
-        let _ = unsafe { DestroyMenu(menu) };
-        return;
+    let items = build_popup_items(connected, update_version.as_deref(), language);
+    let width = s(POPUP_WIDTH);
+    let mut rects = Vec::with_capacity(items.len());
+    let mut cursor_y = s(POPUP_PAD_Y);
+    for item in &items {
+        let item_height = if item.separator {
+            s(POPUP_SEPARATOR_HEIGHT)
+        } else if item.header {
+            s(POPUP_HEADER_HEIGHT)
+        } else {
+            s(POPUP_ITEM_HEIGHT)
+        };
+        rects.push(RECT {
+            left: 0,
+            top: cursor_y,
+            right: width,
+            bottom: cursor_y + item_height,
+        });
+        cursor_y += item_height;
     }
+    let height = cursor_y + s(POPUP_PAD_Y);
 
     let mut point = POINT::default();
     let _ = unsafe { GetCursorPos(&mut point) };
+    let mut work = RECT::default();
     unsafe {
-        let _ = SetForegroundWindow(hwnd);
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut work as *mut RECT as *mut c_void,
+            0,
+        );
+    }
+    let monitor = unsafe { MonitorFromPoint(point, 2) };
+    if !monitor.is_null() {
+        let mut info = MonitorInfo {
+            cb_size: size_of::<MonitorInfo>() as u32,
+            rc_monitor: RECT::default(),
+            rc_work: RECT::default(),
+            dw_flags: 0,
+        };
+        let monitor_ok = unsafe { GetMonitorInfoW(monitor, &mut info) };
+        let _ = (info.cb_size, info.rc_monitor, info.dw_flags);
+        if monitor_ok != 0 {
+            work = info.rc_work;
+        }
+    }
+    let margin = s(4);
+    let min_x = work.left + margin;
+    let max_x = (work.right - width - margin).max(min_x);
+    let min_y = work.top + margin;
+    let max_y = (work.bottom - height - margin).max(min_y);
+    let x = point.x.clamp(min_x, max_x);
+    let y = point.y.clamp(min_y, max_y);
+
+    if !POPUP_CLASS_REGISTERED.load(Ordering::SeqCst) {
+        let class_name = wide(POPUP_WINDOW_CLASS);
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(ptr::null()) });
+        let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW) }
+            .map(|cursor| cursor.0)
+            .unwrap_or(ptr::null_mut());
+        let window_class = WndClassW {
+            style: 0,
+            window_proc: popup_window_proc,
+            class_extra: 0,
+            window_extra: 0,
+            instance,
+            icon: ptr::null_mut(),
+            cursor: arrow_cursor,
+            background_brush: ptr::null_mut(),
+            menu_name: ptr::null(),
+            class_name: class_name.as_ptr(),
+        };
+        unsafe {
+            let atom = RegisterClassW(&window_class);
+            if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return;
+            }
+        }
+        POPUP_CLASS_REGISTERED.store(true, Ordering::SeqCst);
     }
 
-    let command = unsafe {
-        TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            point.x,
-            point.y,
+    let class_name = wide(POPUP_WINDOW_CLASS);
+    let title = wide("Rostfunk");
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(ptr::null()) });
+    let popup = match unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WINDOW_STYLE(WS_POPUP.0),
+            x,
+            y,
+            width,
+            height,
             None,
-            hwnd,
+            None,
+            Some(instance),
             None,
         )
+    } {
+        Ok(popup) => popup,
+        Err(_) => return,
+    };
+
+    let mut popup_state = Box::new(PopupState {
+        items,
+        rects,
+        hover: None,
+        chosen: None,
+        dismissed: false,
+        dpi,
+    });
+    let state_ptr = (&mut *popup_state) as *mut PopupState;
+    unsafe {
+        SetWindowLongPtrW(popup, GWLP_USERDATA, state_ptr as isize);
+        let corner_preference = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            popup,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner_preference as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        );
+        let _ = ShowWindow(popup, SW_SHOW);
+        let _ = SetForegroundWindow(popup);
+        let _ = SetFocus(popup);
+        if let Ok(cursor) = LoadCursorW(None, IDC_ARROW) {
+            let _ = SetCursor(Some(cursor));
+        }
+        let _ = InvalidateRect(popup, ptr::null(), 0);
     }
-    .0 as u32;
 
-    let _ = unsafe { DestroyMenu(menu) };
-    let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+    let mut message = MSG::default();
+    loop {
+        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if result.0 <= 0 {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if popup_state.dismissed {
+            break;
+        }
+    }
+    if !popup_state.dismissed {
+        popup_state.dismissed = true;
+        let _ = unsafe { DestroyWindow(popup) };
+    }
+    let chosen = popup_state.chosen;
+    drop(popup_state);
 
-    match command {
-        ID_DISCONNECT => {
+    match chosen {
+        Some(ID_DISCONNECT) => {
             if connected {
                 let _ = state.sender.send(TrayAction::Disconnect);
             }
         }
-        ID_OPEN_SETTINGS => {
+        Some(ID_OPEN_SETTINGS) => {
             let _ = state.sender.send(TrayAction::OpenSettings);
         }
-        ID_INSTALL_UPDATE => {
+        Some(ID_INSTALL_UPDATE) => {
             let _ = state.sender.send(TrayAction::InstallUpdate);
         }
-        ID_QUIT => {
+        Some(ID_QUIT) => {
             let _ = state.sender.send(TrayAction::Quit);
         }
         _ => {}
     }
 }
 
-fn build_menu(
-    menu: HMENU,
+fn build_popup_items(
     connected: bool,
     update_version: Option<&str>,
     language: Language,
-) -> Result<(), Error> {
+) -> Vec<PopupItem> {
     let strings = Strings::for_language(language);
-    append_menu(
-        menu,
-        MF_STRING | MF_GRAYED,
-        ID_STATUS,
-        strings.status(connected),
-    )?;
-    append_separator(menu)?;
-
-    let disconnect_flags = if connected {
-        MF_STRING
-    } else {
-        MF_STRING | MF_GRAYED
-    };
-    append_menu(
-        menu,
-        disconnect_flags,
-        ID_DISCONNECT,
-        strings.disconnect,
-    )?;
-    append_separator(menu)?;
-    append_menu(menu, MF_STRING, ID_OPEN_SETTINGS, strings.open_settings)?;
+    let mut items = vec![
+        PopupItem {
+            id: ID_STATUS,
+            text: strings.status(connected).to_string(),
+            enabled: false,
+            separator: false,
+            header: true,
+        },
+        PopupItem {
+            id: 0,
+            text: String::new(),
+            enabled: false,
+            separator: true,
+            header: false,
+        },
+        PopupItem {
+            id: ID_DISCONNECT,
+            text: strings.disconnect.to_string(),
+            enabled: connected,
+            separator: false,
+            header: false,
+        },
+        PopupItem {
+            id: 0,
+            text: String::new(),
+            enabled: false,
+            separator: true,
+            header: false,
+        },
+        PopupItem {
+            id: ID_OPEN_SETTINGS,
+            text: strings.open_settings.to_string(),
+            enabled: true,
+            separator: false,
+            header: false,
+        },
+    ];
     if let Some(version) = update_version {
-        let label = strings.install_update(version);
-        append_menu(menu, MF_STRING, ID_INSTALL_UPDATE, &label)?;
+        items.push(PopupItem {
+            id: ID_INSTALL_UPDATE,
+            text: strings.install_update(version),
+            enabled: true,
+            separator: false,
+            header: false,
+        });
     }
-    append_separator(menu)?;
-    append_menu(menu, MF_STRING, ID_QUIT, strings.quit)?;
-
-    Ok(())
+    items.push(PopupItem {
+        id: 0,
+        text: String::new(),
+        enabled: false,
+        separator: true,
+        header: false,
+    });
+    items.push(PopupItem {
+        id: ID_QUIT,
+        text: strings.quit.to_string(),
+        enabled: true,
+        separator: false,
+        header: false,
+    });
+    items
 }
 
-fn append_menu(menu: HMENU, flags: MENU_ITEM_FLAGS, id: u32, text: &str) -> Result<(), Error> {
-    let text = wide(text);
-    unsafe { AppendMenuW(menu, flags, id as usize, PCWSTR(text.as_ptr())) }
+fn scale_dpi(dpi: u32, value: i32) -> i32 {
+    ((value as f64) * (dpi as f64) / 96.0).round() as i32
 }
 
-fn append_separator(menu: HMENU) -> Result<(), Error> {
-    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR(ptr::null())) }
+fn mouse_position(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+    (x, y)
+}
+
+fn popup_hit_test(state: &PopupState, x: i32, y: i32) -> Option<usize> {
+    state
+        .rects
+        .iter()
+        .position(|rect| x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom)
+        .filter(|&index| {
+            let item = &state.items[index];
+            !item.separator && !item.header && item.enabled
+        })
+}
+
+fn dismiss_popup(hwnd: HWND, state: &mut PopupState) {
+    if state.dismissed {
+        return;
+    }
+    state.dismissed = true;
+    let _ = unsafe { DestroyWindow(hwnd) };
+}
+
+fn paint_popup(hwnd: HWND, state: &PopupState) {
+    let mut paint: PaintStruct = unsafe { std::mem::zeroed() };
+    let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+    if hdc.is_null() {
+        return;
+    }
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rect);
+    }
+    let s = |value: i32| scale_dpi(state.dpi, value);
+
+    unsafe {
+        let background = CreateSolidBrush(COLOR_CARD_BG);
+        FillRect(hdc, &rect, background);
+        DeleteObject(background);
+    }
+    let border_rects = [
+        RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.top + 1,
+        },
+        RECT {
+            left: rect.left,
+            top: rect.bottom - 1,
+            right: rect.right,
+            bottom: rect.bottom,
+        },
+        RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.left + 1,
+            bottom: rect.bottom,
+        },
+        RECT {
+            left: rect.right - 1,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        },
+    ];
+    unsafe {
+        let border = CreateSolidBrush(COLOR_CARD_BORDER);
+        for border_rect in &border_rects {
+            FillRect(hdc, border_rect, border);
+        }
+        DeleteObject(border);
+    }
+
+    for (index, item) in state.items.iter().enumerate() {
+        let item_rect = state.rects[index];
+        if item.separator {
+            let line_y = (item_rect.top + item_rect.bottom) / 2;
+            let separator_rect = RECT {
+                left: item_rect.left + s(12),
+                top: line_y,
+                right: item_rect.right - s(12),
+                bottom: line_y + 1,
+            };
+            unsafe {
+                let divider = CreateSolidBrush(COLOR_DIVIDER);
+                FillRect(hdc, &separator_rect, divider);
+                DeleteObject(divider);
+            }
+            continue;
+        }
+        let hovered = state.hover == Some(index);
+        if hovered {
+            let pill = RECT {
+                left: item_rect.left + s(4),
+                top: item_rect.top + s(2),
+                right: item_rect.right - s(4),
+                bottom: item_rect.bottom - s(2),
+            };
+            unsafe {
+                let brush = CreateSolidBrush(COLOR_ACCENT_SOFT);
+                let pen = CreatePen(0, 1, COLOR_ACCENT_SOFT);
+                let old_brush = SelectObject(hdc, brush);
+                let old_pen = SelectObject(hdc, pen);
+                RoundRect(
+                    hdc,
+                    pill.left,
+                    pill.top,
+                    pill.right,
+                    pill.bottom,
+                    s(12),
+                    s(12),
+                );
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_brush);
+                DeleteObject(pen);
+                DeleteObject(brush);
+            }
+        }
+
+        let text_color = if !item.enabled || item.header {
+            COLOR_TEXT_MUTED
+        } else if hovered {
+            COLOR_TEXT_PRIMARY
+        } else {
+            COLOR_TEXT_SECONDARY
+        };
+        let weight = if item.header || hovered { 600 } else { 400 };
+        let font = create_toast_font(s(13), weight);
+        let text = wide(&item.text);
+        let text_margin = s(14);
+        let mut text_rect = RECT {
+            left: item_rect.left + text_margin,
+            top: item_rect.top,
+            right: item_rect.right - text_margin,
+            bottom: item_rect.bottom,
+        };
+        unsafe {
+            let old_font = SelectObject(hdc, font);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, text_color);
+            DrawTextW(
+                hdc,
+                text.as_ptr(),
+                -1,
+                &mut text_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            SelectObject(hdc, old_font);
+            DeleteObject(font);
+        }
+    }
+    unsafe {
+        EndPaint(hwnd, &paint);
+    }
+}
+
+unsafe extern "system" fn popup_window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PopupState;
+    let mut state = if state_ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *state_ptr })
+    };
+    match message {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            if let Some(st) = state.as_deref() {
+                paint_popup(hwnd, st);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_ARROW) } {
+                let _ = unsafe { SetCursor(Some(cursor)) };
+            }
+            if let Some(st) = state.as_deref_mut() {
+                let (x, y) = mouse_position(lparam);
+                let new_hover = popup_hit_test(st, x, y);
+                if st.hover != new_hover {
+                    st.hover = new_hover;
+                    let _ = unsafe { InvalidateRect(hwnd, ptr::null(), 0) };
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_ARROW) } {
+                    let _ = unsafe { SetCursor(Some(cursor)) };
+                }
+                LRESULT(1)
+            } else {
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
+        }
+        WM_LBUTTONUP => {
+            if let Some(st) = state.as_deref_mut() {
+                let (x, y) = mouse_position(lparam);
+                if let Some(index) = popup_hit_test(st, x, y) {
+                    let id = st.items[index].id;
+                    st.chosen = Some(id);
+                    dismiss_popup(hwnd, st);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u32 == VK_ESCAPE {
+                if let Some(st) = state.as_deref_mut() {
+                    dismiss_popup(hwnd, st);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            if let Some(st) = state.as_deref_mut() {
+                dismiss_popup(hwnd, st);
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                if let Some(st) = state.as_deref_mut() {
+                    dismiss_popup(hwnd, st);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if let Some(st) = state.as_deref_mut() {
+                st.dismissed = true;
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
 }
 
 pub fn is_autostart_enabled() -> bool {
