@@ -15,6 +15,13 @@ Rostfunk receives AirPlay screen mirroring from iPhone and MacBook and renders i
 - No FairPlay DRM support.
 - Mirroring audio via AAC-ELD is supported during screen mirroring; audio-only AirPlay / ALAC is not yet implemented.
 
+## Download
+
+Download the latest stable release from [GitHub Releases](https://github.com/darksider110/Rostfunk/releases/latest).
+Pre-release builds are available [here](https://github.com/darksider110/Rostfunk/releases?q=prerelease%3Atrue).
+
+Each release provides `rostfunk.exe`, `Rostfunk-Setup.exe`, and `SHA256SUMS.txt`.
+
 ## Build
 
 Requires Rust (Edition 2024) on Windows x86_64 with the MSVC toolchain.

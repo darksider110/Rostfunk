@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::thread;
 use std::time::Duration;
 
@@ -12,6 +13,9 @@ const RELEASES_URL: &str = "https://api.github.com/repos/darksider110/Rostfunk/r
 const PRERELEASE_RELEASES_URL: &str =
     "https://api.github.com/repos/darksider110/Rostfunk/releases?per_page=5";
 const SHA256SUMS_NAME: &str = "SHA256SUMS.txt";
+const DOWNLOAD_ATTEMPTS: u64 = 3;
+const RETRY_BACKOFF_MS: [u64; 2] = [500, 1500];
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
@@ -754,16 +758,31 @@ fn verify_sha256(path: &PathBuf) -> Result<String, String> {
     Err("failed to parse SHA256 from certutil.exe output".to_string())
 }
 
-pub fn download_and_verify_update<F: FnMut(UpdateProgress)>(
-    info: &UpdateInfo,
-    mut on_progress: F,
-) -> Result<StagedUpdate, String> {
-    let temp_dir = std::env::temp_dir();
-    let safe_version = sanitize_version(&info.version);
-    let new_exe = temp_dir.join(format!("rostfunk-update-{safe_version}.exe"));
-    remove_quietly(&new_exe);
+fn temp_update_path(version: &str, pid: u32, attempt_id: u64) -> PathBuf {
+    let safe_version = sanitize_version(version);
+    std::env::temp_dir().join(format!(
+        "rostfunk-update-{safe_version}-{pid}-{attempt_id}.exe"
+    ))
+}
 
-    let token = github_token();
+fn verify_download_size(actual: u64, expected: Option<u64>) -> bool {
+    match expected {
+        Some(expected) if expected > 0 => actual == expected,
+        _ => true,
+    }
+}
+
+enum DownloadAttemptError {
+    Retryable(String),
+    Fatal(String),
+}
+
+fn download_and_verify_once<F: FnMut(UpdateProgress)>(
+    info: &UpdateInfo,
+    new_exe: &PathBuf,
+    token: Option<&str>,
+    on_progress: &mut F,
+) -> Result<(), DownloadAttemptError> {
     let accept = if token.is_some() {
         "Accept: application/octet-stream"
     } else {
@@ -771,7 +790,10 @@ pub fn download_and_verify_update<F: FnMut(UpdateProgress)>(
     };
     let mut args = vec![
         "-sS".to_string(),
+        "-f".to_string(),
         "-L".to_string(),
+        "--max-redirs".to_string(),
+        "10".to_string(),
         "--connect-timeout".to_string(),
         "10".to_string(),
         "--max-time".to_string(),
@@ -802,27 +824,24 @@ pub fn download_and_verify_update<F: FnMut(UpdateProgress)>(
 
     let mut child = cmd
         .spawn()
-        .map_err(|_| "failed to launch curl.exe".to_string())?;
-    if let Some(token) = token.as_deref() {
+        .map_err(|_| DownloadAttemptError::Retryable("failed to launch curl.exe".to_string()))?;
+    if let Some(token) = token {
         if let Some(mut stdin) = child.stdin.take() {
             if stdin.write_all(curl_config(token).as_bytes()).is_err() {
                 let _ = child.kill();
                 let _ = child.wait();
-                remove_quietly(&new_exe);
-                return Err("failed to authenticate update download".to_string());
+                return Err(DownloadAttemptError::Retryable(
+                    "failed to authenticate update download".to_string(),
+                ));
             }
         }
     }
 
-    on_progress(UpdateProgress::Downloading {
-        downloaded: 0,
-        total: info.size,
-    });
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                let downloaded = fs::metadata(&new_exe).map(|m| m.len()).unwrap_or(0);
+                let downloaded = fs::metadata(new_exe).map(|m| m.len()).unwrap_or(0);
                 on_progress(UpdateProgress::Downloading {
                     downloaded,
                     total: info.size,
@@ -832,61 +851,104 @@ pub fn download_and_verify_update<F: FnMut(UpdateProgress)>(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                remove_quietly(&new_exe);
-                return Err("failed while downloading update".to_string());
+                return Err(DownloadAttemptError::Retryable(
+                    "failed while downloading update".to_string(),
+                ));
             }
         }
     };
     if !status.success() {
-        remove_quietly(&new_exe);
-        return Err("failed to download update".to_string());
+        return Err(DownloadAttemptError::Retryable(
+            "failed to download update".to_string(),
+        ));
     }
 
-    let downloaded = fs::metadata(&new_exe).map(|m| m.len()).unwrap_or(0);
+    let downloaded = fs::metadata(new_exe).map(|m| m.len()).unwrap_or(0);
     on_progress(UpdateProgress::Downloading {
         downloaded,
         total: info.size,
     });
     on_progress(UpdateProgress::Verifying);
 
-    let metadata = fs::metadata(&new_exe).map_err(|_| {
-        remove_quietly(&new_exe);
-        "downloaded update not found".to_string()
+    let metadata = fs::metadata(new_exe).map_err(|_| {
+        DownloadAttemptError::Retryable("downloaded update not found".to_string())
     })?;
+    if !verify_download_size(metadata.len(), info.size) {
+        return Err(DownloadAttemptError::Retryable(
+            "downloaded update size mismatch".to_string(),
+        ));
+    }
     if metadata.len() < 2 {
-        remove_quietly(&new_exe);
-        return Err("downloaded update is empty".to_string());
+        return Err(DownloadAttemptError::Retryable(
+            "downloaded update is empty".to_string(),
+        ));
     }
     let mut header = [0u8; 2];
-    File::open(&new_exe)
+    File::open(new_exe)
         .and_then(|mut file| file.read_exact(&mut header))
         .map_err(|_| {
-            remove_quietly(&new_exe);
-            "failed to read downloaded update".to_string()
+            DownloadAttemptError::Retryable("failed to read downloaded update".to_string())
         })?;
     if &header != b"MZ" {
-        remove_quietly(&new_exe);
-        return Err("downloaded update is not a valid executable".to_string());
+        return Err(DownloadAttemptError::Retryable(
+            "downloaded update is not a valid executable".to_string(),
+        ));
     }
 
     if let Some(expected) = info.sha256.as_deref() {
-        match verify_sha256(&new_exe) {
+        match verify_sha256(new_exe) {
             Ok(actual) if actual.eq_ignore_ascii_case(expected.trim()) => {}
             Ok(_) => {
-                remove_quietly(&new_exe);
-                return Err("downloaded update failed SHA256 verification".to_string());
+                return Err(DownloadAttemptError::Fatal(
+                    "downloaded update failed SHA256 verification".to_string(),
+                ));
             }
-            Err(error) => {
-                remove_quietly(&new_exe);
-                return Err(error);
-            }
+            Err(error) => return Err(DownloadAttemptError::Retryable(error)),
         }
     }
 
-    Ok(StagedUpdate {
-        version: info.version.clone(),
-        exe_path: new_exe,
-    })
+    Ok(())
+}
+
+pub fn download_and_verify_update<F: FnMut(UpdateProgress)>(
+    info: &UpdateInfo,
+    mut on_progress: F,
+) -> Result<StagedUpdate, String> {
+    let token = github_token();
+    let mut last_error = String::new();
+    for attempt in 0..DOWNLOAD_ATTEMPTS {
+        if attempt > 0 {
+            let delay = RETRY_BACKOFF_MS
+                .get((attempt - 1) as usize)
+                .copied()
+                .unwrap_or(1500);
+            thread::sleep(Duration::from_millis(delay));
+        }
+        let attempt_id = NEXT_TEMP_ID.fetch_add(1, AtomicOrdering::Relaxed);
+        let new_exe = temp_update_path(&info.version, std::process::id(), attempt_id);
+        remove_quietly(&new_exe);
+        on_progress(UpdateProgress::Downloading {
+            downloaded: 0,
+            total: info.size,
+        });
+        match download_and_verify_once(info, &new_exe, token.as_deref(), &mut on_progress) {
+            Ok(()) => {
+                return Ok(StagedUpdate {
+                    version: info.version.clone(),
+                    exe_path: new_exe,
+                });
+            }
+            Err(DownloadAttemptError::Fatal(error)) => {
+                remove_quietly(&new_exe);
+                return Err(error);
+            }
+            Err(DownloadAttemptError::Retryable(error)) => {
+                remove_quietly(&new_exe);
+                last_error = error;
+            }
+        }
+    }
+    Err(last_error)
 }
 
 pub fn schedule_replace(staged: &StagedUpdate) -> Result<(), String> {
@@ -1006,6 +1068,32 @@ mod tests {
         let lower_hash = "0123456789abcdef".repeat(4);
         let text = format!("{lower_hash}  rostfunk.exe");
         assert_eq!(parse_sha256sums(&text), Some(lower_hash));
+    }
+
+    #[test]
+    fn temp_update_path_is_unique_per_attempt() {
+        let first = temp_update_path("1.2.3-rc1", 42, 1);
+        let second = temp_update_path("1.2.3-rc1", 42, 2);
+        let other_pid = temp_update_path("1.2.3-rc1", 43, 1);
+        assert_ne!(first, second);
+        assert_ne!(first, other_pid);
+        let name = first.file_name().unwrap().to_string_lossy();
+        assert_eq!(name, "rostfunk-update-1.2.3-rc1-42-1.exe");
+        assert_eq!(first.parent(), Some(std::env::temp_dir().as_path()));
+        let sanitized = temp_update_path("bad/version", 7, 9);
+        assert_eq!(
+            sanitized.file_name().unwrap().to_string_lossy(),
+            "rostfunk-update-bad_version-7-9.exe"
+        );
+    }
+
+    #[test]
+    fn download_size_verification() {
+        assert!(verify_download_size(123, Some(123)));
+        assert!(!verify_download_size(122, Some(123)));
+        assert!(!verify_download_size(124, Some(123)));
+        assert!(verify_download_size(123, None));
+        assert!(verify_download_size(0, Some(0)));
     }
 }
 
